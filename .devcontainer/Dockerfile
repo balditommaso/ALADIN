@@ -105,6 +105,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip uninstall -y torch torchvision || true && \
     python3 -m pip install -r /tmp/requirements.txt
 
+# PULP on the ZCU102 FPGA (fpga-zcu102/README.md): fixed 10 MHz clocks instead of the FLLs, so that the UART
+# baud rate is right. It only changes platform=fpga builds; GVSoC builds are the same.
+COPY pulp-sdk-0001-fpga-fixed-frequencies.patch /tmp/
+RUN cd /pulp-sdk && patch -p1 < /tmp/pulp-sdk-0001-fpga-fixed-frequencies.patch
+
 
 ARG USERNAME=dory
 ARG USER_UID=1000

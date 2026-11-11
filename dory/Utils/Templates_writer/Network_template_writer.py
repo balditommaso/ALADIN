@@ -13,7 +13,10 @@ def print_template_network(
     perf_layer,
     app_directory,
     inc_dir_rel,
-    src_dir_rel
+    src_dir_rel,
+    l2_buffer_size: int,
+    l1_buffer_size: int,
+    num_cores: int
 ):
     # Generate the Network management c file.
     tk = OrderedDict([])
@@ -31,10 +34,11 @@ def print_template_network(
     tk['weights_number'] = weights_number
     tk['verbose_level'] = verbose_level
     tk['performance'] = perf_layer
-    tk['l1_buffer'] = HW_description["memory"]["L1"]["dimension"] - HW_description["HW specific parameters"]["accelerator core0 stack"] - 7 * HW_description["HW specific parameters"]["accelerator core1-7 stack"]
+    tk['l1_buffer'] = l1_buffer_size            # Parser_HW_to_C.l1_buffer_size(): the L1 the stacks leave
+    tk['num_cores'] = num_cores                 # the cores DORY tiled for: stacks reserved, im2col buffers
     tk['master_stack'] = HW_description["HW specific parameters"]["accelerator core0 stack"] 
     tk['slave_stack'] = HW_description["HW specific parameters"]["accelerator core1-7 stack"]
-    tk['l2_buffer_size'] = HW_description["memory"]["L2"]["dimension"] - config_file["code reserved space"] 
+    tk['l2_buffer_size'] = l2_buffer_size       # Parser_HW_to_C.l2_buffer_size(), target-specific
     
     # working frequencies
     tk['fc_frequency'] = HW_description["core frequency"]
@@ -90,7 +94,7 @@ def print_template_network(
             root, 
             "../../Hardware_targets", 
             HW_description["name"], 
-            "Templates/network_c_template.c"
+            "Templates/network.c.t"
         )
     )
     s = tmpl.render(verbose_log=log_str, **tk)
@@ -103,7 +107,7 @@ def print_template_network(
             root, 
             "../../Hardware_targets", 
             HW_description["name"], 
-            "Templates/network_h_template.h"
+            "Templates/network.h.t"
         )
     )
     s = tmpl.render(verbose_log=log_str, **tk)
@@ -116,7 +120,7 @@ def print_template_network(
             root,
             "../../Hardware_targets",
             HW_description["name"],
-            "Templates/main_template.c"
+            "Templates/main.c.t"
         )
     )
     s = tmpl.render(verbose_log=log_str, **tk)

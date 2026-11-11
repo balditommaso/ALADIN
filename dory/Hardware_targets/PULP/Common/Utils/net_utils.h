@@ -20,6 +20,16 @@ typedef struct {
   unsigned int layer_id;
 } layer_args_t;
 
+struct pi_device;
+struct pi_cluster_task;
+
+// The cluster stacks (task->stack_size for core 0, task->slave_stack_size for each of the other task->nb_cores - 1),
+// allocated by DORY in L1 and filled with a pattern; after the run, dory_stacks_free stops the app if a core wrote
+// into the last 64 bytes of its stack (an overflow corrupts the neighbouring one), prints the peaks if verbose,
+// and frees them.
+int dory_stacks_alloc(struct pi_device *cluster, struct pi_cluster_task *task);
+void dory_stacks_free(struct pi_device *cluster, struct pi_cluster_task *task, int verbose);
+
 void print_perf(const char *name, const int cycles, const int macs);
 void checksum(const char *name, const uint8_t *d, size_t size, uint32_t sum_true);
 void print_layer_args(unsigned int *args);

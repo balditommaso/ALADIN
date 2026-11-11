@@ -1,6 +1,5 @@
 import numpy as np
 import copy
-import os
 from .DORY_node import DORY_node
 from .Layer_node import Layer_node
 
@@ -109,10 +108,9 @@ class HW_node(DORY_node):
                 if name in ["l","k"]:
                     constants_memory += weights_dim[0] * self.constant_bits / 8
                 if "bias" in name:
-                    if groups == 1:
-                        bias_memory += weights_dim[0] * self.bias_bits / 8
-                    else:
-                        bias_memory += weights_dim[0] * self.bias_bits / 8 * 16
+                    # one int32 per output channel, depthwise too (pulp-nn-mixed reads pBias[i_ch]); the upstream
+                    # x16 for groups > 1 broke weights_size and the k/lambda offsets of the L3-tiled template
+                    bias_memory += weights_dim[0] * self.bias_bits / 8
 
             
             self.tiling_dimensions[f"L{level-1}"]["bias_memory"] = int(bias_memory)
@@ -159,6 +157,8 @@ class HW_node(DORY_node):
             x = np.where(x < 0, x + (1 << bits), x)
 
         x_masked = x & ((1 << bits) - 1)
+        # zero-pad to whole bytes (e.g. DummyConv's 5x3x3x3 4-bit weights = 135 nibbles)
+        x_masked = np.pad(x_masked, (0, -x_masked.size % n_elements_in_byte))
         x_reshaped = x_masked.reshape((-1, n_elements_in_byte))
 
         po2 = 2 ** (np.arange(n_elements_in_byte) * bits)
@@ -192,8 +192,8 @@ class HW_node(DORY_node):
             if self.weight_bits < 8 and self.group > 1:
                 self.__dict__[weight_name]["value"] = np.asarray(self.__dict__[weight_name]["value"])
                 self.__dict__[weight_name]["value"] = self.__dict__[weight_name]["value"].reshape(
-                    self.__dict__[weight_name]["value"].shape[0] // 2, 
-                    2, 
+                    self.__dict__[weight_name]["value"].shape[0] // (8 // self.weight_bits), 
+                    8 // self.weight_bits,  # channels sharing a byte (2 at 4 bits, 4 at 2 bits), as the kernel unpacks them
                     self.__dict__[weight_name]["value"].shape[1],
                     self.__dict__[weight_name]["value"].shape[2],
                     self.__dict__[weight_name]["value"].shape[3]
@@ -211,7 +211,9 @@ class HW_node(DORY_node):
                     signed
                 )
                 
-            self.check_sum_w += sum(self.__dict__[weight_name]["value"])
+            # sum of the bytes as the C checksum() sees them: int8 weights as uint8, and in int64
+            # (the builtin sum() stays uint8 and wraps under numpy 2)
+            self.check_sum_w += int(np.sum(self.__dict__[weight_name]["value"].astype(np.uint8), dtype=np.int64))
 
         bias_name = ""
         if "Convolution" in self.name or "FullyConnected" in self.name:
@@ -225,101 +227,22 @@ class HW_node(DORY_node):
                 self.__dict__[bias_name]['value'].astype(np.int64).ravel(), 
                 self.bias_bits
             )
-            self.check_sum_w += sum(self.__dict__[bias_name]["value"])
+            self.check_sum_w += int(np.sum(self.__dict__[bias_name]["value"], dtype=np.int64))
 
         if 'k' in self.__dict__:
             self.k["value"] = self._to_uint8(
                 self.k['value'].astype(np.int64).ravel(), 
                 self.constant_bits
             )
-            self.check_sum_w += sum(self.k["value"])
+            self.check_sum_w += int(np.sum(self.k["value"], dtype=np.int64))
 
         if 'l' in self.__dict__:
             self.l["value"] = self._to_uint8(
                 self.l['value'].astype(np.int64).ravel(), 
                 self.constant_bits
             )
-            self.check_sum_w += sum(self.l["value"])
+            self.check_sum_w += int(np.sum(self.l["value"], dtype=np.int64))
 
-
-    def add_checksum_activations_integer(self, load_directory: str, node_number: int, n_inputs: int = 1) -> None:
-        self.check_sum_in = []
-        self.check_sum_out = []
-        for in_idx in range(n_inputs):
-            if node_number == 0:
-                infile = 'input.txt' if n_inputs == 1 else f'input_{in_idx}.txt'
-                try:
-                    try:
-                        x = np.loadtxt(
-                            os.path.join(load_directory, infile), 
-                            delimiter=',', 
-                            dtype=np.uint8, 
-                            usecols=[0]
-                        )
-                    except ValueError:
-                        x = np.loadtxt(
-                            os.path.join(load_directory, infile), 
-                            delimiter=',', 
-                            dtype=np.float, 
-                            usecols=[0]
-                        ).astype(np.int64)
-                    
-                    x = x.ravel()
-                    if self.input_activation_bits <= 8:
-                        x = self._compress(x, self.input_activation_bits)
-                        
-                except FileNotFoundError:
-                    print("========= WARNING ==========")
-                    print(f"Input file {os.path.join(load_directory, 'input.txt')} not found; generating random inputs!")
-                    x = np.random.randint(
-                        low=0, 
-                        high=2**8 - 1,
-                        size=self.input_channels * self.input_dimensions[0] * self.input_dimensions[1],
-                        dtype=np.uint8
-                    )
-            else:
-                infile = f'out_layer{node_number-1}.txt' if n_inputs == 1 else f'out_{in_idx}_layer{node_number-1}.txt'
-                try:
-                    x = np.loadtxt(
-                        os.path.join(load_directory, infile), 
-                        delimiter=',', 
-                        dtype=np.int64, 
-                        usecols=[0]
-                    )
-                except ValueError:
-                    x = np.loadtxt(
-                        os.path.join(load_directory, infile), 
-                        delimiter=',', 
-                        dtype=np.float, 
-                        usecols=[0]
-                    ).astype(np.int64)
-                    
-                if self.input_activation_bits <= 8:
-                    x = self._compress(x.ravel(), self.input_activation_bits)
-
-            self.check_sum_in.append(int(sum(x)))
-            outfile = f'out_layer{node_number}.txt' if n_inputs == 1 else f'out_{in_idx}_layer{node_number}.txt'
-            try:
-                y = np.loadtxt(
-                    os.path.join(load_directory, outfile), 
-                    delimiter=',', 
-                    dtype=np.int64, 
-                    usecols=[0]
-                )
-            except ValueError:
-                y = np.loadtxt(
-                    os.path.join(load_directory, outfile), 
-                    delimiter=',', 
-                    dtype=np.float, 
-                    usecols=[0]
-                ).astype(np.int64)
-                
-            if self.output_activation_bits <= 8:
-                y = self._compress(y.ravel(), self.output_activation_bits)
-            elif self.split_ints and self.output_activation_bits > 8:
-                y = self._to_uint8(y.ravel(), self.output_activation_bits)
-
-            self.check_sum_out.append(int(y.sum()))
 
     def export_to_dict(self) -> None:
         node_dict = {}

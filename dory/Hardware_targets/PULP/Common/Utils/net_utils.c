@@ -1,5 +1,6 @@
 #include "net_utils.h"
 #include "pmsis.h"
+#include "dory_debug.h"         // last: make DEBUG=1 compiles what follows at -O0
 
 void print_perf(const char *name, const int cycles, const int macs) 
 {
@@ -30,6 +31,66 @@ void checksum(const char *name, const uint8_t *d, size_t size, uint32_t sum_true
     printf("sum: %d\n", sum);
   else
     printf("Failed: true [%u] vs. calculated [%u]\n", sum_true, sum);
+}
+
+#define DORY_STACK_PATTERN 0xA5A5A5A5
+#define DORY_STACK_GUARD   64          // bytes at the bottom of every stack that must stay untouched
+
+static int stacks_bytes(const struct pi_cluster_task *task)
+{
+  return task->stack_size + (task->nb_cores - 1) * task->slave_stack_size;
+}
+
+int dory_stacks_alloc(struct pi_device *cluster, struct pi_cluster_task *task)
+{
+  uint32_t *stacks = pi_cl_l1_malloc(cluster, stacks_bytes(task));
+  if (stacks == NULL)
+    return -1;
+  for (int i = 0; i < stacks_bytes(task) / 4; i++)
+    stacks[i] = DORY_STACK_PATTERN;
+  task->stacks = stacks;
+  return 0;
+}
+
+// bytes of a stack its core wrote: from the top down to the deepest word that lost the pattern
+static int stack_used(const uint32_t *bottom, int size)
+{
+  int untouched = 0;
+  while (untouched < size / 4 && bottom[untouched] == DORY_STACK_PATTERN)
+    untouched++;
+  return size - 4 * untouched;
+}
+
+void dory_stacks_free(struct pi_device *cluster, struct pi_cluster_task *task, int verbose)
+{
+  // runtime layout (pulpos pe-eu-v3.S): core 0's stack, then core k's at stack_size + (k - 1) * slave_stack_size
+  uint8_t *stacks = task->stacks;
+  int peak_slaves = 0, peak_core0 = 0;
+  for (int core = 0; core < task->nb_cores; core++)
+  {
+    int size = core ? task->slave_stack_size : task->stack_size;
+    int offset = core ? task->stack_size + (core - 1) * task->slave_stack_size : 0;
+    int used = stack_used((const uint32_t *)(stacks + offset), size);
+    if (used > size - DORY_STACK_GUARD)
+    {
+      printf("ERROR: DORY stack of core %d used %d of %d bytes, into its last %d: raise it in HW_description.json\n",
+             core, used, size, DORY_STACK_GUARD);
+      pmsis_exit(-1);
+    }
+    if (core == 0)
+      peak_core0 = used;
+    else if (used > peak_slaves)
+      peak_slaves = used;
+  }
+  if (verbose)
+  {
+    printf("DORY stack peak: core 0 %d of %d bytes", peak_core0, task->stack_size);
+    if (task->nb_cores > 1)
+      printf(", cores 1-%d %d of %d bytes", task->nb_cores - 1, peak_slaves, task->slave_stack_size);
+    printf("\n");
+  }
+  pi_cl_l1_free(cluster, task->stacks, stacks_bytes(task));
+  task->stacks = NULL;
 }
 
 void print_layer_args(unsigned int *args)

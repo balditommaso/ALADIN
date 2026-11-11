@@ -57,7 +57,7 @@ class onnx_manager(Parser_ONNX_to_DORY):
             if "Addition" in node.name:
                 ## output parameters
                 node.outshift = {}
-                node.outshift["value"] = node.out_shift
+                node.outshift["value"] = round(np.log2(node.out_shift))
                 node.outshift["layout"] = ""
                 node.constant_names.append("outshift")
                 delattr(node, 'out_shift')
@@ -162,7 +162,7 @@ class onnx_manager(Parser_ONNX_to_DORY):
                 node.add_existing_parameter("output_activation_bits", 32)
                 # before merging with activations, conv/FC always have 32b int outputs
                 node.add_existing_parameter("output_activation_type", "int")
-            if node.name in ["QAddition", "Relu", "BNRelu", "Clip", "Mul", "Add", "Div", "Shift"]:
+            if node.name in ["BNRelu", "Clip", "Mul", "Add", "Div", "Shift"]:
                 node.add_existing_parameter("constant_bits", self.BNRelu_bits)
             if node.name in ["Pooling"]:
                 node.add_existing_parameter("output_activation_bits", self.DORY_Graph[i].input_activation_bits)

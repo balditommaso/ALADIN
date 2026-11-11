@@ -1,19 +1,39 @@
 from typing import Any
 
 
+CLUSTER_SIZES = (2, 4, 8)       # num_cores: the cores of the PULP cluster the network is generated for
+
+
+def check_num_cores(num_cores: int) -> None:
+    if num_cores not in CLUSTER_SIZES:
+        raise ValueError(f"num_cores={num_cores}: the PULP cluster has {', '.join(map(str, CLUSTER_SIZES))} cores")
+
+
+def l1_stacks_bytes(hw_description: dict, num_cores: int) -> int:
+    """
+    L1 the cluster stacks take: core 0's plus one per other core of the cluster (num_cores: 2, 4 or 8).
+    network.c gives the runtime the same count (cluster_task.nb_cores = NUM_CORES), 
+    so the tiles get the L1 minus exactly what the stacks occupy.
+
+    The sizes (HW_description.json, 2026-11-11): every frame is fixed (no VLA/alloca), and the deepest chain on a
+    worker core is an L3-tiled layer: L3 wrapper 560 + L2 layer function <= 480 + conv kernel <= 320 + matmul <= 240
+    = 1600 B (gcc -fstack-usage, no LTO), so 1664 B with the 64 B guard band; core 0 runs the network loop on top,
+    +272 B measured, so 2048 B. Measured on GVSoC (LTO), 17 models x 3 platforms, PULP_gvsoc and PULP_L2: at most
+    1288 B and 1560 B. The app checks them after every run (dory_stacks_free in net_utils.c) and stops if a stack
+    reached its last 64 B; with VERBOSE it prints the peaks ("DORY stack peak"), to re-measure when kernels change.
+    """
+    stacks = hw_description["HW specific parameters"]
+    return stacks["accelerator core0 stack"] + (num_cores - 1) * stacks["accelerator core1-7 stack"]
+
 
 class PULPTilerCommon:
-    """Small reusable helper mixin for PULP tilers."""
+    """
+    Small reusable helper mixin for PULP tilers.
+    """
 
     def _available_l1_memory(self) -> int:
         hw = self.HW_node.HW_description
-        num_cores = getattr(self, "num_cores", 8)
-        return (
-            hw["memory"]["L1"]["dimension"]
-            - hw["HW specific parameters"]["accelerator core0 stack"]
-            - (num_cores - 1)
-            * hw["HW specific parameters"]["accelerator core1-7 stack"]
-        )
+        return hw["memory"]["L1"]["dimension"] - l1_stacks_bytes(hw, self.num_cores)
 
 
     def _available_l2_memory(self) -> int:

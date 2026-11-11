@@ -119,27 +119,17 @@ class Layer_node(DORY_node):
                     / self.group
                 )
             )
-            if self.group == 1:
-                self.add_existing_parameter("weight_memory", int(
-                        self.output_channels 
-                        * self.input_channels 
-                        * np.prod(self.kernel_shape) 
-                        / self.group 
-                        * self.weight_bits 
-                        / 8
-                    )
+            # depthwise too: pulp-nn-mixed stores C_out * k * k weights (the upstream x16 for groups > 1, an
+            # NE16 layout, made the L2 offsets of an L2-only app point past the weights)
+            self.add_existing_parameter("weight_memory", int(
+                    self.output_channels
+                    * self.input_channels
+                    * np.prod(self.kernel_shape)
+                    / self.group
+                    * self.weight_bits
+                    / 8
                 )
-            else:
-                self.add_existing_parameter("weight_memory", int(
-                        self.output_channels 
-                        * self.input_channels 
-                        * np.prod(self.kernel_shape) 
-                        / self.group 
-                        * 16 
-                        * self.weight_bits 
-                        / 8
-                    )
-                )
+            )
         else:
             self.add_existing_parameter("MACs", int(0))
             self.add_existing_parameter("weight_memory", int(0))
@@ -169,10 +159,8 @@ class Layer_node(DORY_node):
             if "bias" in name:
                 bias_memory += self.output_channels * self.bias_bits / 8
                 
-        if self.group == 1:
-            self.add_existing_parameter("bias_memory", int(bias_memory))
-        else:
-            self.add_existing_parameter("bias_memory", int(bias_memory * 16))
+        # one int32 per output channel, depthwise too (same fix as HW_node.create_tiling_dimensions)
+        self.add_existing_parameter("bias_memory", int(bias_memory))
         
         self.add_existing_parameter("constants_memory", int(constants_memory))
 

@@ -1,89 +1,27 @@
-from typing import Literal, List, Union
 import os
+from typing import List
 
 from dory.Parsers.HW_node import HW_node
 
 
-class BackendKernelsAdapter:
-    def __init__(self, dirname: str, node: HW_node):
-        self.dirname = dirname
-        self._check_valid_node(node)
+class PulpMixedAdapter:
+    """
+    Kernel files of a layer from pulp-nn-mixed, XpulpV2 (mixed-sw).
+    constant_bits (BNRelu_bits) selects the 32bit or 64bit flavour of the BN parameters.
+    """
+
+    def __init__(self, node: HW_node, constant_bits: int):
         self.node = node
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulp-nn-mixed", "XpulpV2", f"{constant_bits}bit")
+        self._src_dir = os.path.join(root, "src")
+        self._inc_dir = os.path.join(root, "include")
 
-    def _check_valid_node(self, node: HW_node) -> None:
-        _ = node
-        raise NotImplementedError()
-
-    def _root_dir(self) -> Union[os.PathLike, str]:
-        return os.path.join(os.path.dirname(os.path.abspath(__file__)), self.dirname)
-
-    def _get_src_files(self) -> List[str]:
-        raise NotImplementedError()
-
-    def _get_inc_files(self) -> List[str]:
-        raise NotImplementedError()
-
-    @staticmethod
-    def _filter(files: List[str], extension: str):
-        return [file for file in files if file.endswith(extension)]
-
-    def get_src_files(self) -> List[str]:
-        return BackendKernelsAdapter._filter(self._get_src_files(), ".c")
 
     def get_inc_files(self) -> List[str]:
-        return BackendKernelsAdapter._filter(self._get_inc_files(), ".h")
+        return [os.path.join(self._inc_dir, f) for f in sorted(os.listdir(self._inc_dir)) if f.endswith(".h")]
 
 
-class PulpNNAdapter(BackendKernelsAdapter):
-    def __init__(self, dirname: str, node: HW_node, constant_bits: int):
-        super().__init__(dirname, node)
-        self.constant_bits = constant_bits
-
-    def _check_valid_node(self, node: HW_node) -> None:
-        _ = node
-        assert True
-
-    def _src_dir(self) -> Union[os.PathLike, str]:
-        return os.path.join(self._root_dir(), "{}bit/src".format(self.constant_bits))
-
-    def _inc_dir(self) -> Union[os.PathLike, str]:
-        return os.path.join(
-            self._root_dir(), "{}bit/include".format(self.constant_bits)
-        )
-
-    def _get_src_files(self) -> List[str]:
-        path, _, src_files = next(os.walk(self._src_dir()))
-        return [os.path.join(path, file) for file in src_files]
-
-    def _get_inc_files(self) -> List[str]:
-        path, _, inc_files = next(os.walk(self._inc_dir()))
-        return [os.path.join(path, file) for file in inc_files]
-
-
-class PulpMixedAdapter(PulpNNAdapter):
-    def __init__(
-        self,
-        dirname: str,
-        node: HW_node,
-        constant_bits: int,
-        _type: Literal["hw", "sw"],
-    ):
-        self._type = _type
-        if _type == "hw":
-            dirname = os.path.join(dirname, "XpulpNN")
-        elif _type == "sw":
-            dirname = os.path.join(dirname, "XpulpV2")
-        else:
-            assert (
-                False
-            ), "ERROR: Unrecognised PulpMixed kernel library type: {}".format(_type)
-        super().__init__(dirname, node, constant_bits)
-
-    def _check_valid_node(self, node: HW_node) -> None:
-        _ = node
-        assert True
-
-    def _get_src_files(self) -> List[str]:
+    def get_src_files(self) -> List[str]:
         in_bits = str(self.node.get_parameter("input_activation_bits"))
         out_bits = str(self.node.get_parameter("output_activation_bits"))
         in_type = self.node.get_parameter("input_activation_type")[0]
@@ -91,7 +29,6 @@ class PulpMixedAdapter(PulpNNAdapter):
 
         out = "_" + out_type + out_bits
         in_out = "_" + in_type + in_bits + out
-        maybe_x = "x" if self._type == "hw" else ""
 
         src_files = []
 
@@ -110,13 +47,16 @@ class PulpMixedAdapter(PulpNNAdapter):
                 + out_type
                 + out_bits
             )
-            src_files.append(f"Add/{maybe_x}pulp_nn_add{in1_in2_out}.c")
+            src_files.append(f"Add/pulp_nn_add{in1_in2_out}.c")
         elif "Pool" in self.node.name and "Max" in self.node.op_type:
-            src_files.append(f"Pooling/MaxPool/{maybe_x}pulp_nn_maxpool{out}.c")
+            # a maxpool that requantizes or changes precision: pulp_nn_maxpool_<in>_<out>
+            # (same condition as layer_L2_c_pooling_template.c.t); otherwise the plain kernel
+            requant = "outshift" in self.node.constant_names or (in_type, in_bits) != (out_type, out_bits)
+            src_files.append(f"Pooling/MaxPool/pulp_nn_maxpool{in_out if requant else out}.c")
         elif "Pool" in self.node.name and (
             "Avg" in self.node.op_type or "Average" in self.node.op_type
         ):
-            src_files.append(f"Pooling/AvgPool/{maybe_x}pulp_nn_avgpool{in_out}.c")
+            src_files.append(f"Pooling/AvgPool/pulp_nn_avgpool{in_out}.c")
 
         in_out_weights = (
             "_"
@@ -129,39 +69,23 @@ class PulpMixedAdapter(PulpNNAdapter):
             + self.node.get_parameter("weight_type")[0]
             + str(self.node.get_parameter("weight_bits"))
         )
+        lut = "_lut" if self.node.implementation == "lut" else ""
         if "Conv" in self.node.name and self.node.group > 1:
-            if self.node.implementation == "lut":
-                src_files.append(f"Depthwise/{maybe_x}pulp_nn_depthwise_lut{in_out_weights}.c")
-            else:
-                src_files.append(f"Depthwise/{maybe_x}pulp_nn_depthwise{in_out_weights}.c")
-            
+            src_files.append(f"Depthwise/pulp_nn_depthwise{lut}{in_out_weights}.c")
         elif "Conv" in self.node.name and self.node.group == 1:
-            if self.node.conv1d and self._type == "hw":
-                src_files.append(f"Convolution/xpulp_nn_conv1d{in_out_weights}.c")
-            else:
-                if self.node.implementation == "lut":
-                    src_files.append(f"Convolution/{maybe_x}pulp_nn_conv_lut{in_out_weights}.c")
-                else:
-                    src_files.append(f"Convolution/{maybe_x}pulp_nn_conv{in_out_weights}.c")
+            src_files.append(f"Convolution/pulp_nn_conv{lut}{in_out_weights}.c")
         elif "FullyConnected" in self.node.name and self.node.output_activation_bits == 32:
-            if self.node.implementation == "lut":
-                src_files.append(f"LinearNoQuant/{maybe_x}pulp_nn_linear_lut{in_out_weights}.c")
-            else:
-                src_files.append(f"LinearNoQuant/{maybe_x}pulp_nn_linear{in_out_weights}.c")
+            src_files.append(f"LinearNoQuant/pulp_nn_linear{lut}{in_out_weights}.c")
         elif "FullyConnected" in self.node.name:
-            if self.node.implementation == "lut":
-                src_files.append(f"LinearQuant/{maybe_x}pulp_nn_linear_lut{in_out_weights}.c")
-            else:
-                src_files.append(f"LinearQuant/{maybe_x}pulp_nn_linear{in_out_weights}.c")
+            src_files.append(f"LinearQuant/pulp_nn_linear{lut}{in_out_weights}.c")
 
         if ("Conv" in self.node.name or "FullyConnected" in self.node.name) and \
             self.node.get_parameter("output_activation_bits") != 32:
-                
-            in_bits_matmul = "8" if self._type == "sw" else str(in_bits)
+            # the XpulpV2 conv/linear kernels unpack their input to 8 bit before the matmul
             in_out_weights = (
                 "_"
                 + in_type
-                + in_bits_matmul
+                + "8"
                 + "_"
                 + out_type
                 + out_bits
@@ -169,47 +93,6 @@ class PulpMixedAdapter(PulpNNAdapter):
                 + self.node.get_parameter("weight_type")[0]
                 + str(self.node.get_parameter("weight_bits"))
             )
-            if self.node.implementation == "lut":
-                src_files.append(
-                    f"MatrixMultiplication/{maybe_x}pulp_nn_matmul_lut{in_out_weights}.c"
-                )
-            else:
-                src_files.append(
-                    f"MatrixMultiplication/{maybe_x}pulp_nn_matmul{in_out_weights}.c"
-                )
+            src_files.append(f"MatrixMultiplication/pulp_nn_matmul{lut}{in_out_weights}.c")
 
-        src_files = [os.path.join(self._src_dir(), file) for file in src_files]
-
-        return src_files
-
-
-class PulpNNXAdapter(BackendKernelsAdapter):
-    def __init__(self, dirname: str, node: HW_node, accelerator_name: Literal["ne16"]):
-        self.accelerator_name = accelerator_name
-        super().__init__(dirname, node)
-
-    def _check_valid_node(self, node: HW_node) -> None:
-        if self.accelerator_name == "ne16":
-            assert True  
-
-    def _get_ne16_src_files(self) -> List[str]:
-        return ["src/pulp_nnx_ne16.c", "ne16/hal/ne16_hal.c"]
-
-    def _get_ne16_inc_files(self) -> List[str]:
-        return [
-            "ne16/gvsoc/ne16_gvsoc_logging.h",
-            "ne16/hal/ne16_defs.h",
-            "ne16/hal/ne16_hal.h",
-        ]
-
-    def _get_src_files(self) -> List[str]:
-        src_files = ["util/pulp_nnx_util.c"]
-        if self.accelerator_name == "ne16":
-            src_files += self._get_ne16_src_files()
-        return [os.path.join(self._root_dir(), file) for file in src_files]
-
-    def _get_inc_files(self) -> List[str]:
-        inc_files = ["inc/pulp_nnx.h", "util/pulp_nnx_util.h"]
-        if self.accelerator_name == "ne16":
-            inc_files += self._get_ne16_inc_files()
-        return [os.path.join(self._root_dir(), file) for file in inc_files]
+        return [os.path.join(self._src_dir, file) for file in src_files]

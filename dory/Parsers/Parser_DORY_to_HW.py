@@ -17,10 +17,7 @@ class Parser_DORY_to_HW:
         supported_nodes: List[str], 
         HW_description: Dict[str, Any], 
         config_file: Dict[str, Any], 
-        Tiler: Tiler_PULP, 
-        network_directory: str = None, 
-        n_inputs: int = 1,
-        verify_checksum: bool = True,
+        Tiler: Tiler_PULP,
         num_cores: int = 8
     ):
         self.supported_nodes = supported_nodes
@@ -29,10 +26,7 @@ class Parser_DORY_to_HW:
         self.Pattern_rewriter = Pattern_rewriter
         self.rules = rules
         self.HW_description = HW_description
-        self.network_directory = network_directory
         self.config_file = config_file
-        self.n_inputs = n_inputs
-        self.verify_checksum = verify_checksum
         self.num_cores = num_cores
         HW_node.Tiler = Tiler
 
@@ -351,6 +345,11 @@ class Parser_DORY_to_HW:
 
     def formatting_constant_parameters_tensors_and_activations(self) -> None:
         print("\nDORY Backend: Formatting constants and adding checksums")
+        # packs sub-byte weights and turns bias/k/l into little-endian bytes of bias_bits/constant_bits:
+        # Parser_HW_to_C writes the constants as raw uint8, so without this every int32 lost its upper bytes.
+        # The activation checksums come from dory.Utils.integer_reference.set_checksums
+        for node in self.DORY_Graph:
+            node.add_checksum_w_integer()
 
 
     def full_graph_parsing(self):

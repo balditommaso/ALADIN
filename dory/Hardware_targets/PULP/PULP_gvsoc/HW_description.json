@@ -35,8 +35,8 @@
 	"core frequency": 100000000,
 	"accelerator frequency": 100000000,
 	"HW specific parameters":{
-		"accelerator core0 stack": 3800,
-		"accelerator core1-7 stack": 3600		
+		"accelerator core0 stack": 2048,
+		"accelerator core1-7 stack": 1664
 	},
     "split_ints": true,
     "blocking_dma_transfers": false

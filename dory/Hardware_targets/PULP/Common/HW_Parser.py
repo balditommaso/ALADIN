@@ -3,6 +3,7 @@ import json
 import os
 from dory.Parsers import HW_node, Layer_node
 from dory.Parsers.Parser_DORY_to_HW import Parser_DORY_to_HW
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import check_num_cores
 from functools import partial
 
 
@@ -10,30 +11,19 @@ from functools import partial
 class onnx_manager_PULP(Parser_DORY_to_HW):
     
     LAYERS_SUPPORTED = [
-        "Convolution", 
-        "Pooling", 
-        "FullyConnected", 
-        "Addition", 
-        "QAddition",
-        "ReluConvolution", 
-        "ReluPooling", 
-        "ReluFullyConnected", 
-        "ReluAddition", 
-        "ReluQAddition",
-        "BNReluConvolution", 
-        "RequantPooling", 
-        "BNReluFullyConnected", 
-        "BNReluAddition", 
-        "BNReluQAddition"
+        "Convolution",
+        "Pooling",
+        "FullyConnected",
+        "Addition",
+        "BNReluConvolution",
+        "RequantPooling",
+        "BNReluFullyConnected",
     ]
 
     def __init__(
         self, 
-        graph: list[HW_node.HW_node], 
-        config_file: dict = None, 
-        config_file_dir: str = None, 
-        n_inputs: int = 1, 
-        verify_checksum: bool = True,
+        graph: list[HW_node.HW_node],
+        config_file: dict = None,
         num_cores: int = 8,
         L1_capacity: int = None,
         L2_capacity: int = None
@@ -51,7 +41,7 @@ class onnx_manager_PULP(Parser_DORY_to_HW):
         if L2_capacity is not None:
             HW_description["memory"]["L2"]["dimension"] = L2_capacity
         
-        assert 1 <= num_cores <= 8
+        check_num_cores(num_cores)
         
         try:
             db = HW_description['double_buffering']
@@ -64,25 +54,15 @@ class onnx_manager_PULP(Parser_DORY_to_HW):
             
         tiler = self.get_tiler()
         tiler = partial(tiler, double_buffering=self.double_buffering)
-        
-        network_directory = None
-        if config_file_dir is not None and hasattr(config_file, "onnx_file"):
-            network_directory = os.path.join(
-                config_file_dir, 
-                os.path.dirname(config_file["onnx_file"])
-            )
-            
+
         super().__init__(
-            graph, 
-            rules, 
-            pattern_rewriter, 
-            self.LAYERS_SUPPORTED, 
+            graph,
+            rules,
+            pattern_rewriter,
+            self.LAYERS_SUPPORTED,
             HW_description,
-            config_file, 
-            tiler, 
-            network_directory, 
-            n_inputs, 
-            verify_checksum,
+            config_file,
+            tiler,
             num_cores
         )
 
@@ -145,7 +125,47 @@ class onnx_manager_PULP(Parser_DORY_to_HW):
                 weights["layout"] = "CoutKCin"
 
 
+    def pad_input_channels(self) -> None:
+        """
+        pulp-nn-mixed needs whole bytes per HWC input pixel (C_in * in_bits) and per output-channel weight
+        row (kh * kw * C_in * w_bits), e.g. a first conv on RGB with 4-bit weights has 13.5 bytes per row.
+        The network-input conv gets zero input channels with zero weights (output unchanged; the C parser
+        pads the input image to match); any other misaligned conv is rejected.
+        """
+        for i, node in enumerate(self.DORY_Graph):
+            if "Convolution" not in node.name or node.group != 1:
+                continue
+            row = int(np.prod(node.kernel_shape)) * node.weight_bits
+            aligned = lambda c: (c * node.input_activation_bits) % 8 == 0 and (c * row) % 8 == 0
+            if aligned(node.input_channels):
+                continue
+            if i != 0:
+                raise NotImplementedError(
+                    f"{node.name} (layer {i}): {node.input_channels} input channels at {node.input_activation_bits}-bit "
+                    f"activations / {node.weight_bits}-bit weights do not fill whole bytes"
+                )
+            c_in = node.input_channels
+            while not aligned(c_in):
+                c_in += 1
+            weights = self._get_weights_attr(node)              # CoutCinK, padded along C_in
+            pad = [(0, 0)] * weights["value"].ndim
+            pad[1] = (0, c_in - node.input_channels)
+            weights["value"] = np.pad(weights["value"], pad)
+            print(f"PULP Backend: {node.name} input channels padded {node.input_channels} -> {c_in} for byte alignment")
+            node.input_channels_unpadded = node.input_channels
+            node.input_channels = c_in
+        # outputs (= every later input) must fill whole bytes per HWC pixel too; not padded (the consumers'
+        # weights would have to follow), so such a model is rejected, e.g. 5 channels at 4 bits
+        for i, node in enumerate(self.DORY_Graph):
+            if (node.output_channels * node.output_activation_bits) % 8:
+                raise NotImplementedError(
+                    f"{node.name} (layer {i}): {node.output_channels} output channels at "
+                    f"{node.output_activation_bits} bits do not fill whole bytes per pixel"
+                )
+
+
     def adjust_data_layout(self) -> None:
+        self.pad_input_channels()
         print("\nPULP Backend: Adjusting Data Layout to HWC and CoutKCin.")
         for i, node in enumerate(self.DORY_Graph):
              self.adjust_node_data_layout(node, i)

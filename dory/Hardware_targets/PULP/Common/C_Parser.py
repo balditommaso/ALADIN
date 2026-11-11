@@ -11,6 +11,7 @@ import dory.Utils.Templates_writer.Layer2D_template_writer as Layer2D_writer
 import dory.Utils.Templates_writer.Makefile_template_writer as Makefile_writer
 from dory.Utils.Templates_writer.TemplateWriter import TemplateWriter
 import dory.Hardware_targets.PULP.Backend_Kernels.BackendKernelsAdapter as BackendKernelsAdapter
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import check_num_cores, l1_stacks_bytes
 
 
 class C_Parser_PULP(Parser_HW_to_C):
@@ -25,7 +26,7 @@ class C_Parser_PULP(Parser_HW_to_C):
         verbose_level: str, 
         perf_layer: str, 
         model_dir: str = None, 
-        precision_library: str = "auto", 
+        precision_library: str = "mixed-sw",
         app_directory: str = "./application", 
         n_inputs: int = 1,
         L1_capacity: int = None,
@@ -42,11 +43,14 @@ class C_Parser_PULP(Parser_HW_to_C):
         if L2_capacity is not None:
             HW_description["memory"]["L2"]["dimension"] = L2_capacity
             
-        if precision_library == "auto":
-            self.precision_library = C_Parser_PULP._auto_precision_library(graph) 
-        else:
-            self.precision_library = precision_library
+        check_num_cores(num_cores)
+
+        if precision_library != "mixed-sw":
+            raise ValueError(
+                f"precision_library {precision_library!r}: only 'mixed-sw' (pulp-nn-mixed, XpulpV2) is supported"
+            )
             
+        self.precision_library = precision_library
         self.source_Constant_bits_library = config_file["BNRelu_bits"]
         self.config_file = config_file
 
@@ -71,62 +75,20 @@ class C_Parser_PULP(Parser_HW_to_C):
         self.double_buffering = db
 
 
-    @staticmethod
-    def _auto_precision_library(graph):
-        precision_library = "8bit"
-        for node in graph:
-            if "Addition" not in node.name and "Pool" not in node.name:
-                if node.get_parameter('output_activation_bits') < 8 or \
-                    node.get_parameter('input_activation_bits') < 8 or \
-                    node.get_parameter('weight_bits') < 8:
-                    
-                    precision_library = 'mixed-sw'
-            else:
-                if node.get_parameter('output_activation_bits') < 8 or \
-                    node.get_parameter('input_activation_bits') < 8:
-                        
-                    precision_library = 'mixed-sw'
-        return precision_library
+    def l1_buffer_size(self) -> int:
+        """The L1 tile buffer: what the tilers budget (PULPTilerCommon._available_l1_memory), same formula."""
+        return self.HW_description["memory"]["L1"]["dimension"] - l1_stacks_bytes(self.HW_description, self.num_cores)
 
 
     def node_backend_library(self, node):
         return self.precision_library
 
 
-    def copy_backend_files(self, node, backend_library):
-        if backend_library == "8bit":
-            backendKernelsAdapter = BackendKernelsAdapter.PulpNNAdapter(
-                "pulp-nn", 
-                node, 
-                self.source_Constant_bits_library
-            )
-        elif backend_library == "mixed-sw":
-            backendKernelsAdapter = BackendKernelsAdapter.PulpMixedAdapter(
-                "pulp-nn-mixed", 
-                node, 
-                self.source_Constant_bits_library, 
-                "sw"
-            )
-        elif backend_library == "mixed-hw":
-            backendKernelsAdapter = BackendKernelsAdapter.PulpMixedAdapter(
-                "pulp-nn-mixed", 
-                node, 
-                self.source_Constant_bits_library, 
-                "hw"
-            )
-        elif backend_library == "ne16":
-            backendKernelsAdapter = BackendKernelsAdapter.PulpNNXAdapter(
-                "pulp-nnx", 
-                node, 
-                "ne16"
-            )
-        else:
-            raise ValueError(f"Unrecognised backend library: {backend_library}")
-
-        for file in backendKernelsAdapter.get_src_files():
+    def copy_backend_files(self, node):
+        adapter = BackendKernelsAdapter.PulpMixedAdapter(node, self.source_Constant_bits_library)
+        for file in adapter.get_src_files():
             shutil.copy(file, self.src_dir)
-
-        for file in backendKernelsAdapter.get_inc_files():
+        for file in adapter.get_inc_files():
             shutil.copy(file, self.inc_dir)
 
 
@@ -145,7 +107,7 @@ class C_Parser_PULP(Parser_HW_to_C):
 
         for i, node in enumerate(self.HWgraph):
             backend_library = self.node_backend_library(node)
-            self.copy_backend_files(node, backend_library)
+            self.copy_backend_files(node)
 
             if n_memory_levels > 2 and \
                 (
@@ -159,6 +121,12 @@ class C_Parser_PULP(Parser_HW_to_C):
                     os.path.join(self.src_dir, node.prefixed_name + ".c"): os.path.join(self.tmpl_dir, "layer_L3_c_template.c.t"),
                     os.path.join(self.inc_dir, node.prefixed_name + ".h"): os.path.join(self.tmpl_dir, "layer_L3_h_template.h.t")
                 })
+                # rows tiled from L3 (n_tile_x or n_tile_y > 1 in the L3 template): only then are the top/bottom
+                # tiles run by the _p_t/_p_b variants; with only the weights in L3, _L2 gets the whole map and its padding
+                rows_in_L3 = (
+                    node.tiling_dimensions["L3"]["input_dimensions"][1] > node.tiling_dimensions["L2"]["input_dimensions"][1]
+                    or node.tiling_dimensions["L3"]["output_dimensions"][1] > node.tiling_dimensions["L2"]["output_dimensions"][1]
+                )
                 
                 if node.tiling_dimensions["L3"]["input_dimensions"][1] > node.tiling_dimensions["L2"]["input_dimensions"][1]:
                     node.tiling_dimensions["L2"]["output_dimensions"][1] = int(
@@ -177,7 +145,8 @@ class C_Parser_PULP(Parser_HW_to_C):
                         
                 node.name = node.name + "_L2"
                 padding = node.pads
-                node.pads = [0, padding[1], 0, padding[3]]
+                if rows_in_L3:
+                    node.pads = [0, padding[1], 0, padding[3]]
                 tk = self.l2_template_keywords(node, backend_library)
                 TemplateWriter.write(tk, self.l2_template_mapping(node, backend_library))
                 node.name = node.name[:-3]
@@ -245,4 +214,5 @@ class C_Parser_PULP(Parser_HW_to_C):
             self.HW_description,
             prefix+"vars.mk",
             self.app_directory,
-            template_location_rel="Templates/vars.mk_template")
+            self.num_cores,
+            template_location_rel="Templates/vars.mk.t")

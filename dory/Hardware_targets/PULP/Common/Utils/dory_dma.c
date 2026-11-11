@@ -14,6 +14,7 @@
 #define MCHAN_EVENT_BIT (ARCHI_CL_EVT_DMA0)  // 8
 #endif
 #include "mchan.h"
+#include "dory_debug.h"         // last: make DEBUG=1 compiles what follows at -O0
 
 
 #if   defined(MCHAN_POLLED)

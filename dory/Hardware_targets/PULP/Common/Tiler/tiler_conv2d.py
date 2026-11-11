@@ -5,9 +5,6 @@ from ortools.constraint_solver import pywrapcp
 from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import PULPTilerCommon
 
 
-CLUSTER_NODES = 8
-
-
 @dataclass(frozen=True)
 class TileShape:
     """Concrete tile dimensions after the solver has produced a solution."""
@@ -430,9 +427,11 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             weight_bytes = double_buffering * (
                 tile_n_in * int(np.prod(ks)) * self.HW_node.weight_bits
             ) // 8
+            # pulp-nn depthwise im2col per core: dim_kernel_x * (dim_in_y + pad_t + pad_b) + dim_kernel_x,
+            # i.e. kernel width and input tile HEIGHT (not channels)
             im2col_bytes = (
                 cores
-                * (ks[0] * (tile_n_in + pads[0] + pads[2]) + ks[0])
+                * (ks[1] * (tile_h_in + pads[0] + pads[2]) + ks[1])
                 * precision_parallelism
             )
             unpacked_weight_bytes = 0
@@ -606,7 +605,7 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             )
             im2col_l1 = (
                 cores
-                * (ks[0] * (in_ch + pads[0] + pads[2]) + ks[0])
+                * (ks[1] * (tile_h_in + pads[0] + pads[2]) + ks[1])   # kernel width x input tile height
                 * precision_parallelism
             )
             unpacked_weights_l1 = 0
@@ -877,14 +876,9 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
         precision_parallelism = self._precision_parallelism()
         
         if group == 1:
-            im2col = int(
-                2
-                * cores
-                * int(np.prod(ks))
-                * in_ch
-                * self.HW_node.input_activation_bits
-                / 8
-            )
+            # bytes whatever the input precision: every pulp-nn-mixed conv kernel unpacks 2/4-bit inputs to 8 bits
+            # (pulp_nn_im2col_*_to_*8), per core 2 * ch_in * kernel_h * kernel_w; same as _symbolic_l1_memory
+            im2col = 2 * cores * int(np.prod(ks)) * in_ch
             unpacked_weights = 0
         else:
             im2col = (
@@ -977,18 +971,8 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
 
         self.HW_node.L3_input = int(comes_from_l3)
         return comes_from_l3
-                
 
-    def _available_l1_memory(self) -> int:
-        hw = self.HW_node.HW_description
-        return (
-            hw["memory"]["L1"]["dimension"]
-            - hw["HW specific parameters"]["accelerator core0 stack"]
-            - (CLUSTER_NODES - 1)
-            * hw["HW specific parameters"]["accelerator core1-7 stack"]
-        )
-    
-    
+
     def _concrete_l1_memory(
         self,
         tile: TileShape,
@@ -1072,7 +1056,7 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             )
             constants_bytes = (
                 int(double_buffering)
-                * self.__to_bytes(constants_bits)
+                * self._bits_to_bytes(constants_bits)
             )
 
         return MemoryBreakdown(

@@ -1,0 +1,34 @@
+diff --color -ruN a/rtos/pulpos/common/include/pos/implem/freq.h b/rtos/pulpos/common/include/pos/implem/freq.h
+--- a/rtos/pulpos/common/include/pos/implem/freq.h	2026-11-09 10:55:53.279017066 +0100
++++ b/rtos/pulpos/common/include/pos/implem/freq.h	2026-11-09 10:56:09.397787574 +0100
+@@ -34,6 +34,10 @@
+ 
+ static inline int32_t pi_freq_set(pi_freq_domain_e domain, uint32_t freq)
+ {
++#if defined(__PLATFORM__) && defined(ARCHI_PLATFORM_FPGA) && __PLATFORM__ == ARCHI_PLATFORM_FPGA
++    // FPGA clocks are fixed by the bitstream: ignore requests, keep reporting the real value
++    return 0;
++#endif
+     pos_freq_domains[pos_freq_get_fll(domain)] = freq;
+     return pos_fll_set_freq(pos_freq_get_fll(domain), freq);
+ }
+diff --color -ruN a/rtos/pulpos/pulp/kernel/chips/pulp/soc.c b/rtos/pulpos/pulp/kernel/chips/pulp/soc.c
+--- a/rtos/pulpos/pulp/kernel/chips/pulp/soc.c	2026-11-09 10:55:53.276572772 +0100
++++ b/rtos/pulpos/pulp/kernel/chips/pulp/soc.c	2026-11-09 10:56:06.348855783 +0100
+@@ -23,6 +23,16 @@
+ 
+ void pos_soc_init()
+ {
++#if __PLATFORM__ == ARCHI_PLATFORM_FPGA
++    // On FPGA the FLLs are replaced by fixed Xilinx clocks and their config registers only
++    // return dummy constants, so decoding them gives bogus frequencies (and a wrong UART
++    // baud divisor). Report the real, fixed frequency instead; build with
++    // -DARCHI_FPGA_FREQUENCY=<Hz> to match the bitstream (10 MHz for the ZCU102 port).
++    for (int i = 0; i < ARCHI_NB_FLL; i++)
++        pos_freq_domains[i] = ARCHI_FPGA_FREQUENCY;
++    return;
++#endif
++
+     pos_fll_constructor();
+ 
+     pos_freq_domains[PI_FREQ_DOMAIN_FC] = pos_fll_init(POS_FLL_FC);

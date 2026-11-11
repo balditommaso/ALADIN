@@ -13,8 +13,9 @@ workspaces*
 pulp_nn_network_test.txt
 HW_description.json
 */HW_description.json
+!dory/Hardware_targets/PULP/PULP_L2/HW_description.json
 .pytest_cache
 .venv
 models/*
 output/*
-tests/*
+models.back/*

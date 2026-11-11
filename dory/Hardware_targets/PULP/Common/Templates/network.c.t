@@ -15,6 +15,7 @@ l3_supported = DORY_HW_graph[0].HW_description['memory']['levels'] > 2
 % for layer in list_h:
 #include "${layer}"
 % endfor
+#include "dory_debug.h"         // last: make DEBUG=1 compiles what follows at -O0
 
 % if sdk == 'pulp-sdk':
 #define ICACHE_CTRL_UNIT 0x10201400
@@ -24,6 +25,11 @@ l3_supported = DORY_HW_graph[0].HW_description['memory']['levels'] > 2
 % if verbose:
 #define VERBOSE 1
 % endif
+
+// the cluster DORY generated this network for: L1 stacks, per-core buffers (im2col) and tiling are sized for it
+#if NUM_CORES != ${num_cores}
+#error "DORY generated this network for a ${num_cores}-core cluster: build with CORE=${num_cores} (the Makefile default), or regenerate with num_cores=CORE"
+#endif
 
 // CONSTANTS
 % if l3_supported:
@@ -115,10 +121,18 @@ struct ${prefix}network_run_token ${prefix}network_run_async(void *l2_buffer, si
   pi_open_from_conf(&cluster_dev, &conf);
   if (pi_cluster_open(&cluster_dev))
     return;
-  // Then offload an entry point, this will get executed on the cluster controller
+  // Then offload an entry point, this will get executed on the cluster controller.
+  // Stacks only for the cores used (the runtime default is all of them): the L1 DORY reserved for them.
+  cluster_task.nb_cores = NUM_CORES;
   cluster_task.stack_size = ${master_stack};
   cluster_task.slave_stack_size = ${slave_stack};
+  if (dory_stacks_alloc(&cluster_dev, &cluster_task))
+  {
+    printf("ERROR: DORY could not allocate the cluster stacks in L1\n");
+    pmsis_exit(-1);
+  }
   pi_cluster_send_task_to_cl(&cluster_dev, &cluster_task);
+  dory_stacks_free(&cluster_dev, &cluster_task, ${int(verbose)});
   return (struct ${prefix}network_run_token) {
     .cluster_dev = cluster_dev
   };
@@ -403,6 +417,9 @@ void ${prefix}network_run_cluster(void *args)
       L2_output,
       activations_out_size[${len(DORY_HW_graph) - 1}]
   );
+#ifdef VERBOSE
+  printf("DORY L2 buffer peak: %d of %d bytes\n", directional_mem_peak, directional_mem_size);
+#endif
 
 <%
 final_node = DORY_HW_graph[-1]

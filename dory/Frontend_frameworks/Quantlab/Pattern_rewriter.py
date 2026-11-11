@@ -13,12 +13,8 @@ class Pattern_rewriter:
     def execute(self, rule, i):
         if rule == "BNRelu_requant":
             self.BNRelu_requant_pattern_rewriter(i)
-        if rule == "Relu":
-            self.Relu_pattern_rewriter(i)
         if rule == "PadConvolution" or rule == "PadPooling":
             self.PADNode_pattern_rewriter(i)
-        # if rule == "QAdd":
-        #     self.QAdd_pattern_rewriter(i)
         return self.graph
 
     def BNRelu_requant_pattern_rewriter(self, i):
@@ -80,42 +76,6 @@ class Pattern_rewriter:
         for ele in sorted(i, reverse = True):
             del self.graph[ele]
         self.graph.insert(i[0], DORY_BNRelu_node)
-
-    def Relu_pattern_rewriter(self, i):
-        DORY_Relu_node = DORY_node.DORY_node()
-        DORY_Relu_node.name = "Relu"
-        DORY_Relu_node.op_type = "Relu"
-        DORY_Relu_node.input_indexes = self.graph[i[0]].input_indexes
-        DORY_Relu_node.output_index = self.graph[i[-1]].output_index
-        DORY_Relu_node.number_of_input_nodes = self.graph[i[0]].number_of_input_nodes
-        DORY_Relu_node.number_of_input_constants = 2
-        DORY_Relu_node.output_activation_bits = self.graph[i[-1]].out_bits
-        DORY_Relu_node.branch_out = None
-        DORY_Relu_node.branch_in = None
-        DORY_Relu_node.branch_change = None
-        DORY_Relu_node.branch_last = None
-
-        ### outmul ###
-        for key, value in self.graph[i[0]].__dict__.items():
-            if isinstance(value, dict):
-                outmul = value["value"]
-        DORY_Relu_node.outmul = {}
-        DORY_Relu_node.outmul["value"] = int(outmul)
-        DORY_Relu_node.outmul["layout"] = ""
-        ### outshift ###
-        for key, value in self.graph[i[1]].__dict__.items():
-            if isinstance(value, dict):
-                outshift = (value["value"][0] if isinstance(value["value"].tolist(),list) else value["value"])
-        DORY_Relu_node.outshift = {}
-        DORY_Relu_node.outshift["value"] = round(np.log2(outshift))
-        DORY_Relu_node.outshift["layout"] = ""
-        DORY_Relu_node.min = self.graph[i[-1]].min
-        DORY_Relu_node.max = self.graph[i[-1]].max
-        DORY_Relu_node.output_activation_type = "int" if self.graph[i[-1]].min < 0 else "uint"
-        DORY_Relu_node.constant_names = ["outmul", "outshift"]
-        for ele in sorted(i, reverse = True):
-            del self.graph[ele]
-        self.graph.insert(i[0], DORY_Relu_node)
 
     def PADNode_pattern_rewriter(self, i):
         DORY_Pad_node = self.graph[i[-1]]

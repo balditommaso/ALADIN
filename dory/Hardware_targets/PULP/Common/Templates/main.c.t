@@ -12,7 +12,14 @@ single_input = n_inputs == 1
 #include "${prefix}network.h"
 
 #include "pmsis.h"
+#include "dory_debug.h"         // last: make DEBUG=1 compiles what follows at -O0
 
+% if not l3_supported:
+// L2-only: a static activation buffer of exactly the peak network.c allocates in it (computed by DORY), so that
+// the linker checks code + constants + input + activations against the L2 at build time
+PI_L2 static uint8_t l2_buffer[${l2_buffer_size}] __attribute__((aligned(4)));
+
+% endif
 % if verbose:
 #define VERBOSE 1
 % endif
@@ -33,20 +40,21 @@ void application(void * arg)
   mem_init();
   ${prefix}network_initialize();
 % endif
+% if l3_supported:
   /*
     Allocating space for input
   */
   void *l2_buffer = pi_l2_malloc(${l2_buffer_size});
-  if (NULL == l2_buffer) 
+  if (NULL == l2_buffer)
   {
 #ifdef VERBOSE
-    printf("ERROR: L2 buffer allocation failed.");
+    printf("ERROR: L2 buffer allocation failed.\n");
 #endif
     pmsis_exit(-1);
   }
-#ifdef VERBOSE
+% endif
+  // always printed: dory.Utils.gvsoc.measure_code_reserve reads where the buffer lands
   printf("\nL2 Buffer alloc initial\t@ 0x%08x:\tOk\n", (unsigned int)l2_buffer);
-#endif
   size_t l2_input_size = ${int(DORY_HW_graph[0].tiling_dimensions["L2"]["input_activation_memory"])};
   size_t input_size = 1000000;
   int initial_dir = 1;
@@ -79,7 +87,11 @@ void application(void * arg)
   ram_free(ram_input, input_size);
   ${prefix}network_terminate();
 % endif
+% if l3_supported:
   pi_l2_free(l2_buffer, ${l2_buffer_size});
+% endif
+  // end-of-run marker: `make run platform=fpga` stops reading the ZCU102's UART when it sees it
+  printf("DORY: end of run\n");
 }
 
 int main () {
@@ -99,7 +111,7 @@ int main () {
 % endif
 
 % if sdk == 'pulp-sdk':
-  #if __PLATFORM__ == ARCHI_PLATFORM_FPGA
+  #if __PLATFORM__ == ARCHI_PLATFORM_FPGA && defined(ICACHE_PREFETCH)   // not defined for pulp-open (ZCU102)
     *(int*)(ICACHE_PREFETCH) = 0xFFFF;
   #endif
 % endif

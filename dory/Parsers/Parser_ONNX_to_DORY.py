@@ -13,10 +13,8 @@ class Parser_ONNX_to_DORY:
         "Convolution", 
         "Pooling", 
         "FullyConnected", 
-        "Addition", 
-        "QAddition", 
-        "Relu", 
-        "BNRelu", 
+        "Addition",
+        "BNRelu",
         "Requant"
     ]
     

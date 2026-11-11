@@ -49,6 +49,16 @@ class Parser_HW_to_C:
             node.name = node.name + str(i)
 
 
+    def l2_buffer_size(self) -> int:
+        """Bytes of the L2 activation buffer of main.c: the L2 the 'code reserved space' leaves (L3 targets)."""
+        return self.HW_description["memory"]["L2"]["dimension"] - self.config_file["code reserved space"]
+
+
+    def l1_buffer_size(self) -> int:
+        """Bytes of the L1 tile buffer of network.c: the L1 the cluster stacks leave (target-specific)."""
+        raise NotImplementedError
+
+
     def mapping_network_to_C_file(self) -> None:
         print("\nGenerating the .c file of the network.")
         Network_writer.print_template_network(
@@ -59,7 +69,10 @@ class Parser_HW_to_C:
             self.perf_layer,
             self.app_directory,
             self.inc_dir_rel,
-            self.src_dir_rel
+            self.src_dir_rel,
+            self.l2_buffer_size(),
+            self.l1_buffer_size(),
+            self.num_cores
         )
 
 
@@ -69,21 +82,16 @@ class Parser_HW_to_C:
             self.HWgraph,
             self.HW_description,
             self.save_string_for_Makefile,
-            self.app_directory
+            self.app_directory,
+            self.num_cores
         )
 
 
     def l2_c_template(self, node: HW_node, backend_library: str) -> str:
         if "Pool" in node.name:
-            if backend_library == '1D_Conv':
-                return "pooling_layer_1D_template.c"
-            else:
-                return "layer_L2_c_pooling_template.c"
+            return "layer_L2_c_pooling_template.c.t"
         elif "Addition" in node.name:
-            if backend_library == '1D_Conv':
-                return "add_layer_1D_template.c"
-            else:
-                return "layer_L2_c_addition_template.c"
+            return "layer_L2_c_addition_template.c.t"
         else:
             return "layer_L2_c_conv_template.c.t"
 
@@ -114,63 +122,73 @@ class Parser_HW_to_C:
                 os.system('cp -L "{}" {}'.format(file_to_copy, self.inc_dir))
 
 
+    @staticmethod
+    def weights_bytes(node: HW_node) -> np.ndarray:
+        """Constants of node as the app stores them: weights, bias, k, lambda as bytes, padded to 4 (empty if none)."""
+        constants = [None, None, None, None]
+
+        for name in node.constant_names:
+            lowered_name = name.lower()
+
+            if "weight" in lowered_name:
+                constants[0] = name
+            elif "bias" in lowered_name:
+                constants[1] = name
+            elif name == "k":
+                constants[2] = name
+            elif name == "l":
+                constants[3] = name
+
+        flattened_values = []
+
+        for key in constants:
+            if key is None:
+                continue
+
+            constant_data = node.__dict__.get(key)
+
+            if constant_data is None or "value" not in constant_data:
+                raise KeyError(
+                    f"Constant {key!r} is missing from node "
+                    f"{node.prefixed_name!r}"
+                )
+
+            value = np.asarray(constant_data["value"])
+            if value.size == 0:
+                continue
+
+            flattened_values.append(value.reshape(-1))
+
+        if not flattened_values:
+            return np.zeros(0, dtype=np.uint8)
+
+        weights = np.concatenate(flattened_values)
+        padding = (-weights.size) % 4
+
+        if padding:
+            weights = np.pad(
+                weights,
+                pad_width=(0, padding),
+                mode="constant",
+                constant_values=0,
+            )
+
+        return weights.astype(np.uint8)
+
+
     def create_hex_weights_files(self) -> None:
         print("\nGenerating .hex weight files.")
 
         os.makedirs(self.hex_dir, exist_ok=True)
 
         for node in self.HWgraph:
-            constants = [None, None, None, None]
-
-            for name in node.constant_names:
-                lowered_name = name.lower()
-
-                if "weight" in lowered_name:
-                    constants[0] = name
-                elif "bias" in lowered_name:
-                    constants[1] = name
-                elif name == "k":
-                    constants[2] = name
-                elif name == "l":
-                    constants[3] = name
-
-            flattened_values = []
-
-            for key in constants:
-                if key is None:
-                    continue
-
-                constant_data = node.__dict__.get(key)
-
-                if constant_data is None or "value" not in constant_data:
-                    raise KeyError(
-                        f"Constant {key!r} is missing from node "
-                        f"{node.prefixed_name!r}"
-                    )
-
-                value = np.asarray(constant_data["value"])
-                if value.size == 0:
-                    continue
-
-                flattened_values.append(value.reshape(-1))
-
-            if not flattened_values:
+            weights = self.weights_bytes(node)
+            if weights.size == 0:
                 continue
-
-            weights = np.concatenate(flattened_values)
-            padding = (-weights.size) % 4
-
-            if padding:
-                weights = np.pad(
-                    weights,
-                    pad_width=(0, padding),
-                    mode="constant",
-                    constant_values=0,
-                )
 
             output_name = f"{node.prefixed_name}_weights.hex"
             output_path = os.path.join(self.hex_dir, output_name)
-            weights.astype(np.uint8).tofile(output_path)
+            weights.tofile(output_path)
 
             print(
                 f"Saved {output_path}: "
@@ -178,46 +196,57 @@ class Parser_HW_to_C:
             )
 
 
+    def input_bytes(self, in_idx: int = 0) -> np.ndarray:
+        """Network input in_idx as the app reads it: HWC bytes, zero channels of pad_input_channels added, sub-byte packed."""
+        infile = 'input.txt' if self.n_inputs == 1 else f'input_{in_idx}.txt'
+        in_node = self.HWgraph[0]
+        in_bits = in_node.input_activation_bits
+        signed = in_node.input_activation_type == "int"
+        try:
+            x_in = np.loadtxt(
+                os.path.join(self.network_directory, infile), 
+                delimiter=',', 
+                dtype=np.int64,     # not uint8: signed sub-byte inputs must reach _compress as negatives
+                usecols=[0]
+            )
+            x_in = x_in.flatten()
+        except FileNotFoundError:
+            print(f"========= WARNING ==========\n" \
+                f"Input file {os.path.join(self.network_directory, 'input.txt')} not found;\n" \
+                "generating random inputs!"
+            )
+            np.random.seed(42)
+            x_in = np.random.randint(
+                low=-2**(in_node.input_activation_bits - 1) if signed else 0, 
+                high=2**(in_node.input_activation_bits - 1) - 1 if signed else 2**in_node.input_activation_bits,
+                size=(
+                    self.HWgraph[0].group 
+                    * getattr(in_node, "input_channels_unpadded", in_node.input_channels)
+                    * self.HWgraph[0].input_dimensions[0] 
+                    * self.HWgraph[0].input_dimensions[1],
+                ),
+                dtype=np.int8 if signed else np.uint8,
+            )
+                
+        # zero channels added by the HW parser for byte alignment (pad_input_channels); HWC, so innermost
+        c_in = getattr(in_node, "input_channels_unpadded", in_node.input_channels)
+        if c_in != in_node.input_channels:
+            x_in = np.pad(
+                np.asarray(x_in, dtype=np.int64).reshape(-1, c_in),
+                ((0, 0), (0, in_node.input_channels - c_in))
+            ).ravel()
+
+        if in_bits != 8:
+            x_in = HW_node._compress(x_in, in_bits, signed)
+        return x_in.astype('uint8')
+
+
     def create_hex_input(self) -> None:
         print("\nGenerating .hex input file.")
         prefix = self.HWgraph[0].prefix
         for in_idx in range(self.n_inputs):
-            infile = 'input.txt' if self.n_inputs == 1 else f'input_{in_idx}.txt'
-            in_node = self.HWgraph[0]
-            in_bits = in_node.input_activation_bits
-            signed = in_node.input_activation_type == "int"
-            try:
-                x_in = np.loadtxt(
-                    os.path.join(self.network_directory, infile), 
-                    delimiter=',', 
-                    dtype=np.uint8, 
-                    usecols=[0]
-                )
-                x_in = x_in.flatten()
-            except FileNotFoundError:
-                print(f"========= WARNING ==========\n" \
-                    f"Input file {os.path.join(self.network_directory, 'input.txt')} not found;\n" \
-                    "generating random inputs!"
-                )
-                np.random.seed(42)
-                x_in = np.random.randint(
-                    low=-2**(in_node.input_activation_bits - 1) if signed else 0, 
-                    high=2**(in_node.input_activation_bits - 1) - 1 if signed else 2**in_node.input_activation_bits,
-                    size=(
-                        self.HWgraph[0].group 
-                        * self.HWgraph[0].input_channels 
-                        * self.HWgraph[0].input_dimensions[0] 
-                        * self.HWgraph[0].input_dimensions[1],
-                    ),
-                    dtype=np.int8 if signed else np.uint8,
-                )
-                    
-            if in_bits != 8:
-                x_in = HW_node._compress(x_in, in_bits, signed)
-            
             string_layer = prefix + "inputs.hex" if self.n_inputs == 1 else f"{prefix}inputs_{in_idx}.hex"
-            save_s = os.path.join(self.hex_dir, string_layer)
-            x_in.astype('uint8').tofile(save_s)
+            self.input_bytes(in_idx).tofile(os.path.join(self.hex_dir, string_layer))
             
 
     @property

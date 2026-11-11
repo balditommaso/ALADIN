@@ -14,6 +14,7 @@
 #include "bsp/flash/hyperflash.h"
 #include "bsp/ram/hyperram.h"
 #include "net_utils.h"
+#include "dory_debug.h"         // last: make DEBUG=1 compiles what follows at -O0
 
 
 
@@ -77,24 +78,21 @@ void __attribute__ ((noinline)) ${func_name_L3}(void *args)
   // weight L3 tiling. Parameters
   pi_cl_ram_req_t req_w, req_k, req_l, req_bias;
   // first tile transfer. Weights, k, lambda
+  // PULP-SDK HyperRAM driver programs the RAM address when a read is queued,
   if (pi_core_id() == 0)
   {
     pi_cl_ram_read(ram, l3_W, db[i_db_w].w, ${weight_dim}, &req_w);
 % if k_dim != 0:
     pi_cl_ram_read(ram, l3_W + ${(weight_dim+bias_dim)*n_tile_W}, db[i_db_w].k, ${k_dim}, &req_k);
-    pi_cl_ram_read(ram, l3_W + ${(weight_dim+bias_dim+k_dim)*n_tile_W}, db[i_db_w].l, ${lambda_dim}, &req_l);
-% endif 
-% if bias_dim != 0:
-    pi_cl_ram_read(ram, l3_W + ${weight_dim*n_tile_W}, db[i_db_w].bias, ${bias_dim}, &req_bias);
-% endif 
-    pi_cl_ram_read_wait(&req_w);
-% if k_dim != 0:
     pi_cl_ram_read_wait(&req_k);
+    pi_cl_ram_read(ram, l3_W + ${(weight_dim+bias_dim+k_dim)*n_tile_W}, db[i_db_w].l, ${lambda_dim}, &req_l);
     pi_cl_ram_read_wait(&req_l);
 % endif
 % if bias_dim != 0:
+    pi_cl_ram_read(ram, l3_W + ${weight_dim*n_tile_W}, db[i_db_w].bias, ${bias_dim}, &req_bias);
     pi_cl_ram_read_wait(&req_bias);
-% endif 
+% endif
+    pi_cl_ram_read_wait(&req_w);
   }
   // switching buffers
 % endif
@@ -158,25 +156,16 @@ void __attribute__ ((noinline)) ${func_name_L3}(void *args)
 
   for (int k = 0; k < ${n_tile_W}; k++) 
   {
-    if (k < ${n_tile_W-1}) 
+    if (k < ${n_tile_W-1})
     {
-      // Fetch next weights
-      if (pi_core_id() == 0) 
+      // Fetch next weights during the tile (with the input prefetch, at most 2 reads in flight; k, lambda and
+      // bias follow the tile)
+      if (pi_core_id() == 0)
       {
         pi_cl_ram_read(ram, l3_W + offset_w, db[!i_db_w].w, ${weight_dim}, &req_w);
         offset_w += ${weight_dim};
-        % if k_dim != 0:
-        pi_cl_ram_read(ram, l3_W + offset_k, db[!i_db_w].k, ${k_dim}, &req_k);
-        offset_k += ${k_dim};
-        pi_cl_ram_read(ram, l3_W + offset_l, db[!i_db_w].l, ${lambda_dim}, &req_l);
-        offset_l += ${lambda_dim};
-        % endif
-        % if bias_dim != 0:
-        pi_cl_ram_read(ram, l3_W + offset_b, db[!i_db_w].bias, ${bias_dim}, &req_bias);
-        offset_b += ${bias_dim};
-        % endif 
       }
-    }  
+    }
 % else:
     int k = 0;
 % endif
@@ -213,17 +202,23 @@ void __attribute__ ((noinline)) ${func_name_L3}(void *args)
 
     pi_cl_team_barrier(0);
 % if n_tile_W > 1:
-    if (pi_core_id() == 0)
+    if (pi_core_id() == 0 && k < ${n_tile_W-1})
     {
-      // waiting for weights, lambda, and k
-      pi_cl_ram_read_wait(&req_w);
+      // next k, lambda and bias one at a time, then wait for the weights prefetched during the tile
 % if k_dim != 0:
+      pi_cl_ram_read(ram, l3_W + offset_k, db[!i_db_w].k, ${k_dim}, &req_k);
       pi_cl_ram_read_wait(&req_k);
+      offset_k += ${k_dim};
+      pi_cl_ram_read(ram, l3_W + offset_l, db[!i_db_w].l, ${lambda_dim}, &req_l);
       pi_cl_ram_read_wait(&req_l);
+      offset_l += ${lambda_dim};
 % endif
 % if bias_dim != 0:
+      pi_cl_ram_read(ram, l3_W + offset_b, db[!i_db_w].bias, ${bias_dim}, &req_bias);
       pi_cl_ram_read_wait(&req_bias);
+      offset_b += ${bias_dim};
 % endif
+      pi_cl_ram_read_wait(&req_w);
     }
     i_db_w = !i_db_w;
   }   

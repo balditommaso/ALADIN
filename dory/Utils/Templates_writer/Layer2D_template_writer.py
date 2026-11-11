@@ -7,6 +7,7 @@ import sys
 import os
 
 from dory.Parsers.HW_node import HW_node
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import l1_stacks_bytes
 
 
 
@@ -52,16 +53,16 @@ def _standard_conv_im2col_bytes(
 
 def _depthwise_im2col_bytes(
     num_cores: int, 
-    kernel_h: str | int, 
-    tile_n_in: str | int, 
+    kernel_w: str | int, 
+    tile_h_in: str | int, 
     pad_top: str | int, 
     pad_bottom: str | int, 
     precision_parallelism: str | int
 ) -> int:
-    """Scratch bytes required by the inherited depthwise kernel layout."""
+    """Scratch bytes of the pulp-nn depthwise im2col: per core dim_kernel_x * (dim_in_y + pads) + dim_kernel_x."""
     return (
         int(num_cores)
-        * (int(kernel_h) * (int(tile_n_in) + int(pad_top) + int(pad_bottom)) + int(kernel_h))
+        * (int(kernel_w) * (int(tile_h_in) + int(pad_top) + int(pad_bottom)) + int(kernel_w))
         * int(precision_parallelism)
     )
 
@@ -411,7 +412,7 @@ def l2_layer_template(
             )
         else:
             tk['im2col_dim'] = _depthwise_im2col_bytes(
-                num_cores, fs1, tile_n_in, padding_top, padding_bottom, precision_parallelism
+                num_cores, fs2, tile_h_in, padding_top, padding_bottom, precision_parallelism   # kernel width, input tile height
             )
 
         if "FullyConnected" in node.name:
@@ -484,6 +485,18 @@ def l2_layer_template(
     # flags
     tk['conv1d'] = node.conv1d
     tk['dilations'] = node.dilations
+
+    # the layer must fit the L1 tile buffer of network.c (what the tilers budget): a layout past its end overwrites
+    # the end of L1 at run time; depthwise kernels also unpack weights after im2col (pwt_buffer: per core
+    # kernel_h * kernel_w << log2(8 / weight bits), pulp_nn_depthwise_*)
+    if "Conv" in node.name and DW == 1:
+        tk['buffer_l1_total'] += num_cores * fs1 * fs2 * max(1, 8 // ds_W)
+    l1_buffer = node.HW_description["memory"]["L1"]["dimension"] - l1_stacks_bytes(node.HW_description, num_cores)
+    if tk['buffer_l1_total'] > l1_buffer:
+        raise ValueError(
+            f"{node.name}: its L1 layout needs {tk['buffer_l1_total']} bytes, the L1 tile buffer has {l1_buffer} "
+            f"(the tiler under-counted it)"
+        )
 
     # logging debug info
     log_str = ""

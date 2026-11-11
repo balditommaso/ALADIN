@@ -21,9 +21,9 @@ class DoryConfigParser(BaseTrasformation):
     
     def apply(self, model: ModelWrapper) -> Tuple[ModelWrapper, bool]:
         graph = model.graph
-        # defaults
-        self.config["BNRelu_bits"] = 32
-        self.config["code reserved space"] = self.code_size
+
+        self.config.setdefault("BNRelu_bits", 32)
+        self.config.setdefault("code reserved space", self.code_size)
         
         # we handle only models with just one input
         self.config["n_inputs"] = 1

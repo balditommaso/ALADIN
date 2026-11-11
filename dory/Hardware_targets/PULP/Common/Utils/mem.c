@@ -30,6 +30,7 @@ typedef struct pi_hyperram_conf ram_conf_t;
 typedef struct pi_default_ram_conf ram_conf_t;
 #define ram_conf_init(conf) pi_default_ram_conf_init(conf)
 #endif
+#include "dory_debug.h"         // last: make DEBUG=1 compiles what follows at -O0
 
 #define BUFFER_SIZE 128
 static uint8_t buffer[BUFFER_SIZE];

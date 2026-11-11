@@ -9,7 +9,8 @@ def print_template_Makefile(
     HW_description,
     save_string,
         app_directory,
-        template_location_rel="Templates/Makefile_template"):
+        num_cores,
+        template_location_rel="Templates/Makefile.t"):
     # Generate the Makefile, including all files to upload on the hyperflash
     tk = OrderedDict([])
     file_list_w = []
@@ -17,11 +18,14 @@ def print_template_Makefile(
         if "Conv" in node.name or "FullyConnected" in node.name:
             file_list_w.append(node.prefixed_name+"_weights.hex")
 
+    tk['num_cores'] = num_cores         # default CORE: the cores DORY tiled for
     tk['n_inputs'] = graph[0].n_test_inputs
     tk['prefix'] = graph[0].prefix
     tk['layers_w'] = file_list_w
     tk['sdk'] = HW_description["software development kit"]["name"]
     tk['do_flash'] = HW_description["memory"]["levels"] > 2
+    # the repo root, for the ZCU102 runner fpga-zcu102/run-zcu102.sh (make run platform=fpga)
+    tk['aladin_root'] = os.path.realpath(os.path.join(os.path.dirname(__file__), "../../.."))
     try:
         blocking_dma_transfers = HW_description['blocking_dma_transfers']
     except KeyError:

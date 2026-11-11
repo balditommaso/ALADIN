@@ -1,0 +1,5 @@
+# LF line endings everywhere (several files inherited from DORY were CRLF)
+* text=auto eol=lf
+*.onnx binary
+*.hex binary
+*.png binary

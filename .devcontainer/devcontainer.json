@@ -7,7 +7,10 @@
   "runArgs": [
     // "--gpus", "all",
     "--cpus=10",
-    "--add-host=host.docker.internal:host-gateway"
+    "--add-host=host.docker.internal:host-gateway",
+    // ZCU102 USB-UART (/dev/ttyUSB*, major 188), also when plugged in after the container started:
+    // fpga-zcu102/run-zcu102.sh creates the device nodes on demand
+    "--device-cgroup-rule=c 188:* rmw"
   ],
 
   "remoteEnv": {

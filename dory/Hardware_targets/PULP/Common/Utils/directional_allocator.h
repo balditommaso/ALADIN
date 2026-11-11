@@ -34,11 +34,19 @@
 
 static void *directional_mem_begin = NULL;
 static void *directional_mem_end = NULL;
+// high-water mark (bytes in use from both ends), printed by verbose apps: the L2-only target sizes the buffer
+// to the peak the DORY generator computes, and the tests compare the two
+static void *directional_mem_base = NULL;
+static int directional_mem_size = 0;
+static int directional_mem_peak = 0;
 
 
 static void directional_allocator_init(void *begin, int size) {
     directional_mem_begin = begin;
     directional_mem_end = begin + size;
+    directional_mem_base = begin;
+    directional_mem_size = size;
+    directional_mem_peak = 0;
 #if DBG_DIRALLOC
     printf("Directional allocator init:\n   Set directional_mem_begin to 0x%X\n   Set directional_mem_end to 0x%X", directional_mem_begin, directional_mem_end);
 #endif
@@ -46,7 +54,7 @@ static void directional_allocator_init(void *begin, int size) {
 
 static void *dmalloc(int size, int direction) {
     void *retval = NULL;
-    if (directional_mem_begin + size < directional_mem_end) {
+    if (directional_mem_begin + size <= directional_mem_end) {
         if (direction == 1) {
             retval = directional_mem_begin;
             directional_mem_begin += size;
@@ -54,9 +62,18 @@ static void *dmalloc(int size, int direction) {
             directional_mem_end -= size;
             retval = directional_mem_end;
         }
+        int used = directional_mem_size - (int)(directional_mem_end - directional_mem_begin);
+        if (used > directional_mem_peak)
+            directional_mem_peak = used;
 #if DBG_DIRALLOC
         printf("Direcional allocator:\n   Allocated %d bytes in direction %d\n   Begin now at 0x%X\n   End now at 0x%X\n", size, direction, directional_mem_begin, directional_mem_end);
 #endif
+    }
+    else {
+        // out of L2: stop with an error; returning NULL lets the layers write through it, corrupt memory and hang
+        printf("ERROR: DORY L2 buffer out of memory: %d bytes requested, %d free\n", size,
+               (int)(directional_mem_end - directional_mem_begin));
+        pmsis_exit(-1);
     }
     return retval;
 }
