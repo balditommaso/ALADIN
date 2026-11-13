@@ -15,6 +15,10 @@ from dory.Frontend_frameworks.QONNX.transformations.dory_quant_parser import Dor
 from dory.Frontend_frameworks.QONNX.transformations.dory_residual_parser import DoryResidualQuantParser
 from dory.Frontend_frameworks.QONNX.transformations.dory_avg_pool_parser import DoryAvgPoolQuantParser
 from dory.Frontend_frameworks.QONNX.transformations.dory_flatten_parser import DoryFlattenParser
+from dory.Frontend_frameworks.QONNX.transformations.dory_data_movement_parser import (
+    DoryConcatQuantCheck,
+    DoryDataMovementParser,
+)
 from dory.Frontend_frameworks.QONNX.transformations.rename_tensors import RenameTensorsSequentially
 
 
@@ -49,10 +53,12 @@ class onnx_manager(Quantlab_onnx_manager):
         model = model.transform(DoryConfigParser(config=config_file, code_size=150000, verbose=verbose))
         model.save(os.path.join(self.log_dir, "C_QONNX_remove_input_quant.onnx"))
         transformed_onnx_path = os.path.join(self.log_dir, "D_QONNX_parse_quant_act.onnx")
+        model = model.transform(DoryConcatQuantCheck(verbose=verbose))      # needs the activation Quant nodes
         model = model.transform(DoryResidualQuantParser())
         model = model.transform(DoryQuantParser(verbose=verbose))
         model = model.transform(DoryAvgPoolQuantParser(verbose=verbose))
         model = model.transform(InferShapes())
+        model = model.transform(DoryDataMovementParser(verbose=verbose))    # needs the shapes; before Flatten
         model = model.transform(DoryFlattenParser(verbose=verbose))
         model = model.transform(RenameTensorsSequentially(verbose=verbose))
 

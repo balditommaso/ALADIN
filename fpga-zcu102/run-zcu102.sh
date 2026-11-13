@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Load an ELF into PULP on the ZCU102 through its UART boot ROM, start it and print its output.
 # Called by `make run platform=fpga` of a DORY app; the FPGA must be programmed (pulp-zcu102: make program)
-# and PULP back in its boot ROM (CPU_RESET after the previous run).
+# and PULP in its boot ROM: a completed DORY app returns there by itself; after a hang or an app error, CPU_RESET.
 #
 #   run-zcu102.sh app.elf [pulp-uartboot.py options, e.g. --until 'DORY: end of run' --timeout 600 --log run.log]
 set -euo pipefail

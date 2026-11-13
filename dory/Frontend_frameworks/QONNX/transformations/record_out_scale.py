@@ -2,6 +2,7 @@ import numpy as np
 from onnx import helper, TensorProto, NodeProto
 from qonnx.core.modelwrapper import ModelWrapper
 from dory.Frontend_frameworks.QONNX.transformations.base import BaseTrasformation
+from dory.Frontend_frameworks.QONNX.transformations.dory_data_movement_parser import DATA_MOVEMENT
 from typing import *
 
 
@@ -10,12 +11,13 @@ def find_quant_producer(model: ModelWrapper, tensor_name: str, depth: int = 5) -
         node = model.find_producer(tensor_name)
         if node is None:
             break
-        
+
         if node.op_type in ["Quant", "Trunc"]:
             return node
-        
+
         tensor_name = node.input[0]
-        depth -= 1
+        if node.op_type not in DATA_MOVEMENT:      # data movement keeps the quantization: free to walk through
+            depth -= 1
     
     raise ValueError("Quant Node not found!")
 
@@ -32,8 +34,9 @@ class RecordOutScale(BaseTrasformation):
     def apply(self, model: ModelWrapper) -> Tuple[ModelWrapper, bool]:
         graph = model.graph
         for node in graph.node:
-            # check operation which could have static parameters
-            if node.op_type in ["Quant", "Add"] or len(node.input) < 2:
+            # check operation which could have static parameters; data movement (concat, channel split and
+            # shuffle) has more inputs but no scale of its own: its inputs are data and shapes, not weights
+            if node.op_type in ["Quant", "Add", "Concat", "Slice", "Reshape", "Transpose"] or len(node.input) < 2:
                 continue
             
             if len(node.input) == 2:

@@ -14,7 +14,8 @@ verbose_level="Check_all+Perf_final", the app prints OK / Failed for every layer
 
 Semantics follow the PULP kernels: integer accumulators; every requantization (conv/FC, add, pooling) is
 round(k*acc / 2^d) + lambda (pulp_nn_requant, 64-bit product), then a clip to the output range; an average
-pool sums its window (the 1/N is in its requant). Tensors are CHW without batch.
+pool sums its window (the 1/N is in its requant); Concat, Split and ChannelShuffle only move the integers (the
+frontend checked that no requantization is needed). Tensors are CHW without batch.
 """
 import json
 import os
@@ -121,6 +122,12 @@ def simulate(graph, x: np.ndarray) -> dict:
             y = _addition(x, tensors[node.input_indexes[1]], node)
         elif node.name == "Pooling":
             y = _pooling(x, node)
+        elif node.name == "Concat":                       # data movement: same quantization, channel axis
+            y = np.concatenate([tensors[i] for i in node.input_indexes], axis=0)
+        elif node.name == "Split":
+            y = x[node.start:node.end]
+        elif node.name == "ChannelShuffle":               # output channel j*g + i = input channel i*C/g + j
+            y = x.reshape(node.groups, -1, *x.shape[1:]).swapaxes(0, 1).reshape(x.shape)
         else:
             raise NotImplementedError(f"{node.name}/{node.op_type} is not simulated")
         tensors[node.output_index] = y
@@ -136,8 +143,11 @@ def _checksum(t: np.ndarray, bits: int, signed: bool) -> int:
 
 def set_checksums(hw_graph, tensors: dict) -> None:
     """Expected input/output checksums of every HW layer, looked up by tensor index (branch-safe)."""
+    # the Copy layers of the PULP_L2 HW parser (Common/views.py) output new tensors, with the values of the copied one
+    copied = {n.output_index: n.reference_output for n in hw_graph if hasattr(n, "reference_output")}
+    values = lambda t: tensors[copied.get(t, t)]
     for node in hw_graph:
-        x, y = tensors[node.input_indexes[0]], tensors[node.output_index]
+        x, y = values(node.input_indexes[0]), values(node.output_index)
         if hasattr(node, "input_channels_unpadded"):   # zero channels added by the HW parser (byte alignment)
             x = np.pad(x, ((0, node.input_channels - x.shape[0]), (0, 0), (0, 0)))
         node.check_sum_in = [_checksum(x, node.input_activation_bits, node.input_activation_type == "int")]

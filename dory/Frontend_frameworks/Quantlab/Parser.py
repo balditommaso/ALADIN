@@ -17,8 +17,10 @@ class onnx_manager(Parser_ONNX_to_DORY):
     # Used to manage the ONNX files. By now, supported Convolutions (PW and DW), Pooling, Fully Connected and Relu.
 
     def __init__(self, onnx, config_file, net_prefix="", *args, **kwargs):
-        layers_accepted = ['Conv', 'Pad', 'Mul', 'Add', 'Div', 'Constant', 'AveragePool', 'GlobalAveragePool', 'MaxPool', 'Cast', 'Clip', 'Floor', 'Flatten', 'Gemm', 'MatMul', 'Shape', 'Gather', 'Unsqueeze', 'Squeeze', 'Concat', 'Reshape', 'Sigmoid', 'LogSoftmax']
-        layers_neglected = ['Cast', 'Floor', 'Flatten', 'Shape', 'Gather', 'Unsqueeze', 'Concat', 'Reshape', 'Sigmoid', 'LogSoftmax', 'Squeeze']
+        # Concat, DoryChannelSplit, DoryChannelShuffle: data movement (QONNX/transformations/dory_data_movement_parser.py).
+        # Concat is a node, no longer neglected: neglecting it replaced the concatenation with one of its inputs.
+        layers_accepted = ['Conv', 'Pad', 'Mul', 'Add', 'Div', 'Constant', 'AveragePool', 'GlobalAveragePool', 'MaxPool', 'Cast', 'Clip', 'Floor', 'Flatten', 'Gemm', 'MatMul', 'Shape', 'Gather', 'Unsqueeze', 'Squeeze', 'Concat', 'Reshape', 'Sigmoid', 'LogSoftmax', 'DoryChannelSplit', 'DoryChannelShuffle']
+        layers_neglected = ['Cast', 'Floor', 'Flatten', 'Shape', 'Gather', 'Unsqueeze', 'Reshape', 'Sigmoid', 'LogSoftmax', 'Squeeze']
         layers_to_node = ['AveragePool', 'MaxPool', 'Conv', 'Gemm', 'MatMul', 'GlobalAveragePool']
         with open(os.path.join(file_path, "rules.json"), 'r') as f:
             rules = json.load(f)
@@ -167,6 +169,15 @@ class onnx_manager(Parser_ONNX_to_DORY):
             if node.name in ["Pooling"]:
                 node.add_existing_parameter("output_activation_bits", self.DORY_Graph[i].input_activation_bits)
                 node.add_existing_parameter("output_activation_type", self.DORY_Graph[i].input_activation_type)
+            if node.name in ["Concat", "Split", "ChannelShuffle"]:
+                # data movement: the integers keep their format
+                if node.name == "Concat":
+                    formats = {(p.output_activation_type, p.output_activation_bits)
+                               for p in self.DORY_Graph if p.output_index in node.input_indexes}
+                    if len(formats) != 1:
+                        raise NotImplementedError(f"Concat {node.output_index}: inputs of different formats {formats}")
+                node.add_existing_parameter("output_activation_bits", node.input_activation_bits)
+                node.add_existing_parameter("output_activation_type", node.input_activation_type)
         #node.add_existing_parameter("output_activation_type", "int") # last
         #node is NOT always int!
 

@@ -6,61 +6,62 @@ from mako.template import Template
 
 import dory.Utils.Templates_writer.writer_utils as utils
 from dory.Hardware_targets.PULP.Common import C_Parser_PULP
-
-
-def l2_activation_peak(graph) -> int:
-    """
-    Peak bytes in use in the L2 activation buffer of an L2-only app: replays the dmalloc/dfree sequence of
-    network.c.t without L3 (each layer's output; inputs and bypasses kept for the residual branches) on the two
-    stacks of the directional allocator. The app measures the same peak and prints it (directional_allocator.h).
-    """
-    out = [int(n.tiling_dimensions["L2"]["output_activation_memory"]) for n in graph]
-    inp = [int(n.tiling_dimensions["L2"]["input_activation_memory"]) for n in graph]
-    b_in = [n.branch_in == 1 for n in graph]
-    b_out = [n.branch_out == 1 for n in graph]
-    b_change = [n.branch_change == 1 for n in graph]
-    stack = [0, 0]                                      # bytes allocated in direction 0 / 1
-    peak, d, bypass, left, right = 0, 1, 0, 0, 0        # main.c: initial_dir = 1
-    for i in range(len(graph)):
-        stack[1 - d] += out[i]                          # L2_output = dmalloc(activations_out_size[i], !dir)
-        peak = max(peak, sum(stack))
-        if b_in[i]:
-            stack[d] -= bypass                          # dfree(bypass_dimension, dir)
-        if b_out[i]:
-            bypass = out[i]
-        if i > 0 and not b_out[i - 1] and not b_change[i - 1]:
-            stack[d] -= inp[i]                          # dfree(activations_size[i], dir)
-        if i < len(graph) - 1:
-            if b_out[i]:                                # direction of the branch that starts here
-                left, right, end_left, z = 0, 0, False, i + 1
-                while z < len(graph) and not b_in[z]:
-                    if end_left:
-                        right += 1
-                    else:
-                        left += 1
-                    end_left = end_left or b_change[z]
-                    z += 1
-                if (left % 2 == 1 and right == 0) or (left % 2 == 0 and right > 0):
-                    d = 1 - d
-            if b_change[i]:
-                bypass = out[i]
-                if right % 2 == 1:
-                    d = 1 - d
-        d = 1 - d
-        assert min(stack) >= 0, f"layer {i}: replay of network.c.t allocations out of sync"
-    return peak
+from dory.Hardware_targets.PULP.Common.views import DATA_MOVEMENT_LAYERS
 
 
 # L2-only apps (no L3, e.g. the ZCU102 FPGA): the constants and the input are L2 arrays in headers (headers/)
-# instead of .hex files streamed from L3; the rest is PULP_gvsoc's (Templates, Utils_files are symlinks)
+# instead of .hex files streamed from L3; the rest is PULP_gvsoc's (Templates, Utils_files are symlinks).
+# Activations: the static memory plan the HW parser decided (PULP_L2/HW_Parser.py), rendered as is: main.c's
+# buffer size, network.c's per-layer offsets (no allocator at run time).
 class C_Parser(C_Parser_PULP):
     def get_file_path(self):
         return "/".join(os.path.realpath(__file__).split("/")[:-1])
 
+    def moves_data(self, node) -> bool:
+        # the names carry the layer number by now (adding_numbers_to_layers): ChannelShuffle1, Copy4
+        return node.name.rstrip("0123456789") in DATA_MOVEMENT_LAYERS
+
+    def l2_c_template(self, node, backend_library: str) -> str:
+        if self.moves_data(node):
+            return "layer_L2_c_data_movement_template.c.t"
+        return super().l2_c_template(node, backend_library)
+
+    def l2_template_keywords(self, node, backend_library):
+        if not self.moves_data(node):
+            return super().l2_template_keywords(node, backend_library)
+        # the names of Layer2D_template_writer's: rows of whole pixels (Tiler_DataMovement_PULP), each pixel
+        # x_stride_c_byte apart (a view's stride from the HW parser, (0, 0) when contiguous)
+        bits = int(node.input_activation_bits)
+        nif_byte = int(node.input_channels) * bits // 8
+        x_h, x_w = (int(d) for d in node.input_dimensions)
+        x_stride_c_byte, y_stride_c_byte = node.view_in[0][1] or nif_byte, node.view_out[1] or nif_byte
+        x_tile_size_h = int(node.tiling_dimensions["L1"]["input_dimensions"][1])
+        return OrderedDict([
+            ("func_name", node.prefixed_name),
+            ("flag_shuffle", int(node.name.startswith("ChannelShuffle"))),
+            ("groups", int(getattr(node, "groups", 1))),
+            ("nif", int(node.input_channels)),
+            ("x_data_size_byte", bits),
+            ("x_h", x_h),
+            ("x_w", x_w),
+            ("x_tile_size_nif_byte", nif_byte),
+            ("x_tile_size_h", x_tile_size_h),
+            ("x_tile_size_byte", x_tile_size_h * x_w * nif_byte),
+            ("x_stride_c_byte", x_stride_c_byte),
+            ("x_stride_w_byte", x_w * x_stride_c_byte),
+            ("y_stride_c_byte", y_stride_c_byte),
+            ("y_stride_w_byte", x_w * y_stride_c_byte),
+            ("double_buffering", node.double_buffering),   # Tiler_DataMovement_PULP: 2, or 1 if L1 is short
+        ])
+
+    def copy_backend_files(self, node):
+        if not self.moves_data(node):
+            super().copy_backend_files(node)
+
     def l2_buffer_size(self) -> int:
-        # no code reserve: exactly the peak network.c allocates, in a static PI_L2 array (main.c), so the linker
-        # checks code + constants + input + activations against the L2 and a model that does not fit fails to build
-        return l2_activation_peak(self.HWgraph)
+        # exactly the plan: a static PI_L2 array (main.c), so the linker checks code + constants + input +
+        # activations against the L2 and a model that does not fit fails to build
+        return self.HWgraph[0].activation_buffer_size
 
     def _write_header(self, name: str, tk: OrderedDict) -> None:
         tmpl = Template(filename=os.path.join(self.get_file_path(), "headers", f"{name}.h.t"))

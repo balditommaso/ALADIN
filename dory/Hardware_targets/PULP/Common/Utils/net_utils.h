@@ -31,7 +31,12 @@ int dory_stacks_alloc(struct pi_device *cluster, struct pi_cluster_task *task);
 void dory_stacks_free(struct pi_device *cluster, struct pi_cluster_task *task, int verbose);
 
 void print_perf(const char *name, const int cycles, const int macs);
-void checksum(const char *name, const uint8_t *d, size_t size, uint32_t sum_true);
+// the sum of the bytes of a tensor: `size` bytes in pixels of channels_byte, stride_c_byte apart (a channel view,
+// PULP_L2: Concat / Split without copies); stride_c_byte 0: contiguous. Computed between layers, reported after the
+// run (network.c: no printf between two measured layers)
+uint32_t checksum_sum(const uint8_t *d, size_t size, size_t channels_byte, size_t stride_c_byte);
+// prints "Checking <name>: Checksum OK" (or Failed, with both sums)
+void checksum_report(const char *name, uint32_t sum, uint32_t sum_true);
 void print_layer_args(unsigned int *args);
 void debug_print_tensor(const DMA_copy *copy, const char *label, size_t max_elems);
 void print_DMA_transfer(DMA_copy *copy, const char *label, unsigned L2_base_addr, unsigned L1_base_addr);

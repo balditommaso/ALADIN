@@ -15,8 +15,13 @@ class Parser_ONNX_to_DORY:
         "FullyConnected", 
         "Addition",
         "BNRelu",
-        "Requant"
+        "Requant",
+        "Concat",
+        "Split",
+        "ChannelShuffle",
     ]
+    # data movement: layers that only move integers (no compute, no requantization)
+    DATA_MOVEMENT_LAYERS = ["Concat", "Split", "ChannelShuffle"]
     
     '''
     Used to manage the ONNX files. By now, supported Convolutions (PW and DW), 
@@ -56,7 +61,7 @@ class Parser_ONNX_to_DORY:
         '''
         new_node = DORY_node.DORY_node()
         new_node.populate_DORY_node(node_iterating, graph, self.net_prefix)
-        if new_node.name in ['FullyConnected', 'Addition', 'Convolution', 'Pooling']:
+        if new_node.name in ['FullyConnected', 'Addition', 'Convolution', 'Pooling'] + self.DATA_MOVEMENT_LAYERS:
             new_node = Layer_node.Layer_node()
             new_node.populate_Layer_node(node_iterating, graph, self.net_prefix)
         return new_node

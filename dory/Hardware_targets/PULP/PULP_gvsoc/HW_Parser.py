@@ -12,3 +12,15 @@ class onnx_manager(onnx_manager_PULP):
 
     def get_tiler(self):
         return Tiler
+
+    def mapping_to_HW_nodes(self) -> None:
+        moving = sorted(
+            {
+                n.name for n in self.DORY_Graph 
+                if n.name in ("Concat", "Split", "ChannelShuffle")
+            }
+        )
+        if moving:
+            raise NotImplementedError(f"{', '.join(moving)}: supported on PULP.PULP_L2 only")
+        
+        super().mapping_to_HW_nodes()

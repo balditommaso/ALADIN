@@ -252,11 +252,19 @@ def l2_layer_template(
     tk['y_tile_size_byte'] = int(math.ceil(tk['y_tile_size_nof'] * tk['y_tile_size_h'] * tk['y_tile_size_w'] * ds_y / 8.0))
     tk['y_tile_size_nof_byte'] = int(math.ceil(tile_n_out * ds_y / 8.0))
     
-    # strides and tile counts
-    tk['x_stride_w_byte'] = int(math.ceil(w_in * n_in * ds_x / 8.0))
-    tk['x_stride_c_byte'] = int(math.ceil(n_in * ds_x / 8.0))
-    tk['y_stride_w_byte'] = int(math.ceil(w_out * n_out * tk['factor'] * ds_y / 8.0))
-    tk['y_stride_c_byte'] = int(math.ceil(n_out * tk['factor'] * ds_y / 8.0))
+    # strides and tile counts. A tensor that is a channel view (PULP_L2 HW parser, Common/views.py) lives inside a
+    # root with more channels: its pixels are the root's stride apart, and the tiles are addressed in the root
+    # (x_root_channels / y_root_channels in dory_get_tile_3d); the channel offset is already in the layer's L2 pointer
+    tk['x_root_channels'] = getattr(node, "x_root_channels", n_in)
+    tk['y_root_channels'] = getattr(node, "y_root_channels", int(n_out * tk['factor']))
+    tk['x_stride_w_byte'] = int(math.ceil(w_in * tk['x_root_channels'] * ds_x / 8.0))
+    tk['x_stride_c_byte'] = int(math.ceil(tk['x_root_channels'] * ds_x / 8.0))
+    tk['y_stride_w_byte'] = int(math.ceil(w_out * tk['y_root_channels'] * ds_y / 8.0))
+    tk['y_stride_c_byte'] = int(math.ceil(tk['y_root_channels'] * ds_y / 8.0))
+    if "Addition" in node.name:         # the second input: a view or not, independently of the first
+        tk['x2_root_channels'] = getattr(node, "x2_root_channels", n_in)
+        tk['x2_stride_w_byte'] = int(math.ceil(w_in * tk['x2_root_channels'] * ds_x2 / 8.0))
+        tk['x2_stride_c_byte'] = int(math.ceil(tk['x2_root_channels'] * ds_x2 / 8.0))
     
     # tile count for each dimension
     tk['tile_dim_h'] = max(int(math.ceil(float(h_out) / float(tk['y_tile_size_h']))), 1)

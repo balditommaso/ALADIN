@@ -68,7 +68,7 @@ class Layer_node(DORY_node):
         Layer_parameters = {}
         Layer_parameters['prefix'] = prefix
         
-        if self.name in ['FullyConnected', 'Addition']:
+        if self.name in ['FullyConnected', 'Addition', 'Concat', 'Split', 'ChannelShuffle']:
             Layer_parameters['kernel_shape'] = [1, 1]
             Layer_parameters['dilations'] = [1, 1]
             Layer_parameters['strides'] = [1, 1]
@@ -101,6 +101,11 @@ class Layer_node(DORY_node):
         if 'Global' in node_iterating.op_type:
             Layer_parameters['kernel_shape'] = Layer_parameters['input_dimensions']
             Layer_parameters['strides'] = [1, 1]
+
+        if self.name == 'Concat':
+            # one input among several: the per-input counts are in self.channels (DoryDataMovementParser); the
+            # loop above leaves whichever input value_info lists last
+            Layer_parameters['input_channels'] = self.channels[0]
         
         if 'group' in Layer_parameters and Layer_parameters['group'] > 1:
             if not (Layer_parameters['group'] == Layer_parameters["output_channels"] == Layer_parameters["input_channels"]):

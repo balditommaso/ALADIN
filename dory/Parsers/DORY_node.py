@@ -93,8 +93,11 @@ class DORY_node:
             'Conv': 'Convolution', 
             'Gemm': 'FullyConnected', 
             'MatMul': 'FullyConnected', 
-            'GlobalAveragePool': 'Pooling', 
-            'Add': 'Addition'
+            'GlobalAveragePool': 'Pooling',
+            'Add': 'Addition',
+            'Concat': 'Concat',
+            'DoryChannelSplit': 'Split',
+            'DoryChannelShuffle': 'ChannelShuffle',
         }
         if node_iterating.op_type in mapping_names.keys():
             DORY_parameters['name'] = mapping_names[node_iterating.op_type]

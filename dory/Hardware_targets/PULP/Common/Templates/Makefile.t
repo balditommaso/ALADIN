@@ -79,8 +79,11 @@ include $(RULES_DIR)/pmsis_rules.mk
 % if sdk == 'pulp-sdk' and not do_flash:
 
 ifeq ($(platform),fpga)
-# replaces pulp-sdk's gapy run (make warns about the overridden recipe); BOARD_ARGS go to pulp-uartboot.py
-BOARD_ARGS ?= --until 'DORY: end of run' --timeout 600
+# replaces pulp-sdk's gapy run (make warns about the overridden recipe); BOARD_ARGS go to pulp-uartboot.py.
+# Stops at the end-of-run marker (the app then returns to the boot ROM: the next run, of any app, needs no
+# CPU_RESET) or at an "ERROR:" line of the app (stack guard, L2 allocator: PULP then stays stopped, press CPU_RESET).
+# BOARD_ARGS=--no-run loads without starting, for the debugger.
+BOARD_ARGS ?= --until 'DORY: end of run|ERROR:.*\n' --timeout 600
 run:
 	${aladin_root}/fpga-zcu102/run-zcu102.sh $(TARGETS) $(BOARD_ARGS)
 endif

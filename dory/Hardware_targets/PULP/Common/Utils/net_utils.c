@@ -19,11 +19,19 @@ void log_perf_csv(const char *layer_name, const int cycles, const int macs)
          layer_name, macs, cycles, perf, NUM_CORES);
 }
 
-void checksum(const char *name, const uint8_t *d, size_t size, uint32_t sum_true) 
+uint32_t checksum_sum(const uint8_t *d, size_t size, size_t channels_byte, size_t stride_c_byte)
 {
   uint32_t sum = 0;
-  for (int i = 0; i < size; i++) sum += d[i];
+  if (stride_c_byte == 0)                   // contiguous
+    for (int i = 0; i < size; i++) sum += d[i];
+  else                                      // a channel view: channels_byte of every stride_c_byte bytes
+    for (int p = 0; p < size / channels_byte; p++)
+      for (int i = 0; i < channels_byte; i++) sum += d[p * stride_c_byte + i];
+  return sum;
+}
 
+void checksum_report(const char *name, uint32_t sum, uint32_t sum_true)
+{
   printf("Checking %s: Checksum ", name);
   if (sum_true == sum)
     printf("OK\n");

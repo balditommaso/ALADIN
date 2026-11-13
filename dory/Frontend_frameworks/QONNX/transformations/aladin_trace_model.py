@@ -210,7 +210,7 @@ def profile_convolution(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
     padding = _ints_attribute(node, "pads")
     stride = _ints_attribute(node, "strides")
     _, C_in, H_in, W_in = input_shape
-    C_out, _, K_h, K_w = weight_shape
+    C_out, C_in_group, K_h, K_w = weight_shape          # C_in_group = C_in / groups (1: depthwise)
     p_t, p_b, p_l, p_r = padding
     s1, s2 = stride
     H_out = (H_in + p_t + p_b - K_h) // s1 + 1
@@ -222,7 +222,7 @@ def profile_convolution(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
         + _tensor_bytes(output_shape, output_bitwidth) 
         + _bias_bytes(model, node)
     )
-    macs = C_out * H_out * W_out * C_in * K_h * K_w
+    macs = C_out * H_out * W_out * C_in_group * K_h * K_w
     
     if get_implementation(node) == "lut":
         # LUT-based implementation adds additional lookup table storage
@@ -238,7 +238,7 @@ def profile_convolution(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
         macs=int(macs),
         memory_bytes=int(total_mem),
         bops=_mac_bops(
-            C_out * H_out * W_out * C_in * K_h * K_w,
+            C_out * H_out * W_out * C_in_group * K_h * K_w,
             input_bitwidth,
             weight_bitwidth,
             output_bitwidth,

@@ -119,6 +119,21 @@ struct ${prefix}network_run_token ${prefix}network_run_async(void *l2_buffer, si
   // open cluster...
   pi_cluster_task(&cluster_task, ${prefix}network_run_cluster, args);
   pi_open_from_conf(&cluster_dev, &conf);
+% if sdk == 'pulp-sdk':
+#if __PLATFORM__ == ARCHI_PLATFORM_FPGA
+  // ZCU102: reset the cluster before opening it, so that its cores start this program's runtime.
+  {
+    volatile uint32_t *cluster_ctrl = (volatile uint32_t *)(ARCHI_APB_SOC_CTRL_ADDR + 0x70);
+    uint32_t ctrl = *cluster_ctrl;
+    *cluster_ctrl = ctrl & ~(1u << 3);
+    for (volatile int i = 0; i < 32; i++)       // some cycles in reset, through the reset synchronizers
+      ;
+    *cluster_ctrl = ctrl | (1u << 3);
+    for (volatile int i = 0; i < 32; i++)       // and out of it before pi_cluster_open programs the cluster
+      ;
+  }
+#endif
+% endif
   if (pi_cluster_open(&cluster_dev))
     return;
   // Then offload an entry point, this will get executed on the cluster controller.
@@ -173,21 +188,43 @@ void ${prefix}network_run_cluster(void *args)
   void *L2_weights = NULL;
   void *L3_weights_curr = L3_weights;
   void *bypass_activations = NULL;
-  // local variables 
+  // local variables
+  int perf_cyc = 0;
+  // Every layer's results are kept and printed after the last layer: a printf between two measured layers changes
+  // the next one's cycles (it evicts the layers' code from the instruction cache; on the board, its UART transfer
+  // overlaps the next layer): +0.9% on GVSoC, +3.2% on the board for ToyShuffleNetV2 (2026-11-13).
+% if 'Yes' in performance:
+  static int layer_cycles[${len(DORY_HW_graph)}];
+% endif
+% if 'Check_all' in verbose_level and render_checksum:
+#ifdef VERBOSE
+  // checksums of each layer's input, weights, output; checked_*: 1 if it was checked (the L3 target skips what is
+  // in L3: checked_in 0, or 2 for a branch input already checked)
+  static uint32_t sum_in[${len(DORY_HW_graph)}], sum_w[${len(DORY_HW_graph)}], sum_out[${len(DORY_HW_graph)}];
+  static char checked_in[${len(DORY_HW_graph)}], checked_w[${len(DORY_HW_graph)}], checked_out[${len(DORY_HW_graph)}];
+#endif
+% endif
+% if l3_supported:
   int residual_number = 0;
   int bypass_dimension = 0;
-% if not l3_supported:
-  int left_branch_nodes = 0, right_branch_nodes = 0;
-  int z = 0;
-  int end_left = 0;
-% endif
-  int perf_cyc = 0;
-% if not l3_supported:
-  L2_input = L2_input_h;
-% endif
 
   // set the pointers of the allocator
   directional_allocator_init(l2_buffer, l2_buffer_size);
+% else:
+  // Static memory plan (Common/memory_plan.py, decided by DORY when generating): the byte offset in l2_buffer of
+  // every layer's output and inputs, -1 for the network input (L2_input_h). Tensors alive at the same time have
+  // disjoint bytes; nothing is allocated at run time.
+  static const int plan_output[${len(DORY_HW_graph)}] = {${", ".join(str(n.plan_output_offset) for n in DORY_HW_graph)}};
+  // inputs in the node's order (an Addition's second input in plan_input2; -2: the layer has none)
+  static const int plan_input[${len(DORY_HW_graph)}] = {${", ".join(str(n.plan_input_offsets[0]) for n in DORY_HW_graph)}};
+  static const int plan_input2[${len(DORY_HW_graph)}] = {${", ".join(str(n.plan_input_offsets[1] if len(n.plan_input_offsets) > 1 else -2) for n in DORY_HW_graph)}};
+% if 'Check_all' in verbose_level and render_checksum:
+  // channel views (Concat / Split without copies, Common/views.py): a layer's input or output inside a larger
+  // tensor has channels_byte of every stride_c_byte bytes; {0, 0}: contiguous
+  static const unsigned short view_in[${len(DORY_HW_graph)}][2] = {${", ".join("{%d, %d}" % n.view_in[0] for n in DORY_HW_graph)}};
+  static const unsigned short view_out[${len(DORY_HW_graph)}][2] = {${", ".join("{%d, %d}" % n.view_out for n in DORY_HW_graph)}};
+% endif
+% endif
 
 % if 'Yes' in performance or 'Perf_final' in verbose_level:
   // perf measurement begin
@@ -196,10 +233,17 @@ void ${prefix}network_run_cluster(void *args)
 
   // count how many layers with weights we have processed to increment the weights_L3 pointer
   int weight_l_cnt = 0; 
-  for (int i = 0; i < ${len(DORY_HW_graph)}; i++) 
+  for (int i = 0; i < ${len(DORY_HW_graph)}; i++)
   {
+% if l3_supported:
     // allocate speace for the output
     L2_output = dmalloc(activations_out_size[i], !dir);
+% else:
+    // where the plan put this layer's tensors
+    L2_output = l2_buffer + plan_output[i];
+    L2_input = plan_input[i] < 0 ? L2_input_h : l2_buffer + plan_input[i];
+    bypass_activations = plan_input2[i] == -2 ? NULL : plan_input2[i] < 0 ? L2_input_h : l2_buffer + plan_input2[i];
+% endif
 
 % if l3_supported:
     // if necessary reserve space for input from L3
@@ -217,23 +261,17 @@ void ${prefix}network_run_cluster(void *args)
 % if 'Check_all' in verbose_level and render_checksum:
 #ifdef VERBOSE
 % if l3_supported:
-    if (L3_input_layers[i] == 1)
-      printf("Input in L3\n");
-    else
-% endif
-    if (i == 0 || branch_change[i-1] == 0) {
-      checksum("L2 input", L2_input, activations_size[i], activations_checksum[i][exec]);
-% if l3_supported:
-      if (allocate_layer[i] == 1)
+    checked_in[i] = L3_input_layers[i] == 1 ? 0 : (i == 0 || branch_change[i-1] == 0) ? 1 : 2;
+    checked_w[i] = allocate_layer[i] == 1;
+    if (checked_in[i] == 1)
+      sum_in[i] = checksum_sum(L2_input, activations_size[i], 0, 0);
 % else:
-      if (layer_with_weights[i])
+    checked_in[i] = 1;          // the plan gives every layer its exact input: always checked
+    checked_w[i] = layer_with_weights[i];
+    sum_in[i] = checksum_sum(L2_input, activations_size[i], view_in[i][0], view_in[i][1]);
 % endif
-        checksum("L2 weights", L2_weights, weights_size[i], weights_checksum[i]);
-      else
-        printf("Weights in L3\n");
-    }
-    else
-      printf("Switching branch, already checked activation\n");
+    if (checked_in[i] == 1 && checked_w[i])
+      sum_w[i] = checksum_sum(L2_weights, weights_size[i], 0, 0);
 #endif
 % endif
     // struct with pointers for the executor
@@ -270,8 +308,7 @@ void ${prefix}network_run_cluster(void *args)
 % endif
 
 % if 'Yes' in performance:
-    print_perf(Layers_name[i], perf_cyc, NODEs_MACS[i]);
-    log_perf_csv(Layers_name[i], perf_cyc, NODEs_MACS[i]);
+    layer_cycles[i] = perf_cyc;
 % endif
 
     // 3-way swap: the old output is the new input
@@ -283,51 +320,34 @@ void ${prefix}network_run_cluster(void *args)
     asm volatile("": : :"memory");
 
 #ifdef VERBOSE
-    printf("Layer %s %d ended: \n", Layers_name[i], i);
 % if 'Check_all' in verbose_level and render_checksum:
 % if l3_supported:
-    if (L3_output_layers[i] == 1) 
-    {
-      printf("Output in L3. Expected checksum: %d\n", activations_out_checksum[i][exec]);
-    } 
-    else 
-    {
+    checked_out[i] = L3_output_layers[i] != 1;
+    if (checked_out[i])
+      sum_out[i] = checksum_sum(L2_output, activations_out_size[i], 0, 0);
+% else:
+    checked_out[i] = 1;
+    sum_out[i] = checksum_sum(L2_output, activations_out_size[i], view_out[i][0], view_out[i][1]);
 % endif
-      checksum(i + 1 < ${len(DORY_HW_graph)} ? "L2 output" : "final output", L2_output, activations_out_size[i], activations_out_checksum[i][exec]);
-% if l3_supported:
-    }
-% endif
-    printf("\n");
 % elif 'Last' in verbose_level:
-    if (i == ${len(DORY_HW_graph) - 1})
-        checksum("final layer", L2_output, activations_out_size[i], activations_out_checksum[i][exec]);
+    if (i == ${len(DORY_HW_graph) - 1})     // after the last layer: nothing measured follows
+      checksum_report("final layer", checksum_sum(L2_output, activations_out_size[i], 0, 0),
+                      activations_out_checksum[i][exec]);
 % endif
 #endif
 
-    // free memory
 % if l3_supported:
+    // free memory
     if (layer_with_weights[i] == 1)
       dfree(weights_size[i], dir);
     dfree(activations_size[i], dir);
-% endif
     if (branch_input[i] == 1)
       dfree(bypass_dimension, dir);
     L2_input = L2_output;
-% if not l3_supported:
-    if  (branch_output[i]==1)
-      {
-        bypass_activations = L2_output;
-        bypass_dimension = activations_out_size[i];
-      }
-
-    if (i > 0 && branch_output[i-1] == 0 && branch_change[i-1] == 0)
-      dfree(activations_size[i], dir);
-% endif
 
     // Residual connections
-    if (i < ${len(DORY_HW_graph) - 1}) 
+    if (i < ${len(DORY_HW_graph) - 1})
     {
-% if l3_supported:
       if (branch_input[i+1] == 1) 
       {
         bypass_activations = dmalloc(bypass_dimension, !dir);
@@ -364,61 +384,58 @@ void ${prefix}network_run_cluster(void *args)
       }
       if (L3_output_layers[i] == 1)
         dfree(activations_out_size[i], !dir);
-% else:
-      if  (branch_output[i] == 1)
-      {
-        left_branch_nodes = 0;
-        right_branch_nodes = 0;
-        z = i + 1;
-        end_left = 0;
-        while (branch_input[z] == 0)
-        {
-          if (end_left == 0)
-            left_branch_nodes += 1;
-          else
-            right_branch_nodes += 1;
-          if (branch_change[z] == 1)
-            end_left = 1;
-          z += 1;
-        }
-        if ((left_branch_nodes % 2 == 1) && (right_branch_nodes == 0))
-          dir = !dir;
-        if ((left_branch_nodes % 2 == 0) && (right_branch_nodes > 0))
-          dir = !dir;
-      }
-
-      if (branch_change[i]==1)
-      {
-        L2_input = bypass_activations;
-        bypass_activations = L2_output;
-        bypass_dimension = activations_out_size[i];
-        if (right_branch_nodes % 2 == 1)
-          dir = !dir;
-      }
-% endif
     }
-% if l3_supported:
     // shift the pointer to the weights of the next layer
     if (layer_with_weights[i])
        L3_weights_curr += L3_weights_size[weight_l_cnt++];
-% endif
     // change direction of the double buffer
     dir = !dir;
+% endif
   }
-  // copy the network output back to L2
-  for (int i = 0; i < activations_out_size[${len(DORY_HW_graph)-1}]; i++)
+  // every layer's results, in the order they used to be printed per layer, now that no layer runs any more
+  for (int i = 0; i < ${len(DORY_HW_graph)}; i++)
   {
-    *((uint8_t*)(l2_final_output + i)) = *((uint8_t*)(L2_output + i));
-  }
-  
-  // Copy the final network output into the caller-provided L2 buffer.
-  memcpy(
-      l2_final_output,
-      L2_output,
-      activations_out_size[${len(DORY_HW_graph) - 1}]
-  );
+% if 'Check_all' in verbose_level and render_checksum:
 #ifdef VERBOSE
+    if (checked_in[i] == 0)
+      printf("Input in L3\n");
+    else if (checked_in[i] == 2)
+      printf("Switching branch, already checked activation\n");
+    else
+    {
+      checksum_report("L2 input", sum_in[i], activations_checksum[i][exec]);
+      if (checked_w[i])
+        checksum_report("L2 weights", sum_w[i], weights_checksum[i]);
+      else
+        printf("Weights in L3\n");
+    }
+#endif
+% endif
+% if 'Yes' in performance:
+    print_perf(Layers_name[i], layer_cycles[i], NODEs_MACS[i]);
+    log_perf_csv(Layers_name[i], layer_cycles[i], NODEs_MACS[i]);
+% endif
+#ifdef VERBOSE
+    printf("Layer %s %d ended: \n", Layers_name[i], i);
+% if 'Check_all' in verbose_level and render_checksum:
+    if (checked_out[i])
+      checksum_report(i + 1 < ${len(DORY_HW_graph)} ? "L2 output" : "final output", sum_out[i],
+                      activations_out_checksum[i][exec]);
+    else
+      printf("Output in L3. Expected checksum: %d\n", activations_out_checksum[i][exec]);
+    printf("\n");
+% endif
+#endif
+  }
+  // copy the network output to the caller's L2 buffer: memmove, since that buffer (main.c passes l2_buffer) can
+  // overlap where the output is (the plan places tensors anywhere in it)
+  memmove(l2_final_output, L2_output, activations_out_size[${len(DORY_HW_graph) - 1}]);
+#ifdef VERBOSE
+% if l3_supported:
   printf("DORY L2 buffer peak: %d of %d bytes\n", directional_mem_peak, directional_mem_size);
+% else:
+  printf("DORY L2 activation plan: %d bytes\n", (int)l2_buffer_size);
+% endif
 #endif
 
 <%

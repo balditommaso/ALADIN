@@ -2,6 +2,8 @@
 from .tiler_conv2d import Tiler_Conv2D_PULP as Tiler_Conv2D
 from .tiler_pool2d import Tiler_Pool2D_PULP as Tiler_Pool2D
 from .tiler_add import Tiler_Add_PULP as Tiler_Add
+from .tiler_data_movement import Tiler_DataMovement_PULP as Tiler_DataMovement
+from dory.Hardware_targets.PULP.Common.views import DATA_MOVEMENT_LAYERS
 from dory.Parsers.HW_node import HW_node
 
 
@@ -45,6 +47,8 @@ class Tiler_PULP:
             return Tiler_Pool2D(self).get_tiling(level)
         elif 'Addition' in self.HW_node.name:
             return Tiler_Add(self).get_tiling(level)
+        elif self.HW_node.name in DATA_MOVEMENT_LAYERS:
+            return Tiler_DataMovement(self).get_tiling(level)
         else:
             print("Not supported Layer.")
             return None

@@ -4,6 +4,7 @@ from onnx import helper, numpy_helper, TensorProto
 from qonnx.core.modelwrapper import ModelWrapper, NodeProto
 from dory.Frontend_frameworks.QONNX.transformations.base import BaseTrasformation
 from dory.Frontend_frameworks.QONNX.transformations.fold_static_quant import *
+from dory.Frontend_frameworks.QONNX.transformations.dory_data_movement_parser import DATA_MOVEMENT
 from qonnx.util.basic import get_by_name
 from typing import *
 
@@ -12,19 +13,22 @@ MAX_DEPTH = 5
         
 
 def get_prev_out_scale(mw: ModelWrapper, node: NodeProto) -> np.array:
-    curr_node = deepcopy(node)
     curr_node = mw.find_producer(node.input[0])
-    for _ in range(MAX_DEPTH):
+    depth = 0
+    while depth < MAX_DEPTH:
         if curr_node.op_type == "Quant":
             return np.array(mw.get_initializer(curr_node.input[1]))
         buffer = get_by_name(curr_node.attribute, "out_scale")
         if buffer is not None:
             return numpy_helper.to_array(buffer.t)
-        
+        # data movement keeps the scale: walked through without counting (a ShuffleNetV2 unit puts several
+        # between a quantizer and the next requant)
+        if curr_node.op_type not in DATA_MOVEMENT:
+            depth += 1
         curr_node = mw.find_producer(curr_node.input[0])
         if curr_node is None:
             return np.array(1)
-        
+
     raise ValueError(f"Output scale of the previous {node.name} not found!")
 
 

@@ -96,8 +96,8 @@ void ${func_name}(
   DMA_copy_x.tid = dma_id;
 
   DMA_copy_x2.hwc_to_chw = 0;
-  DMA_copy_x2.stride_2d = ${x_stride_w_byte};
-  DMA_copy_x2.stride_1d = ${x_stride_c_byte};
+  DMA_copy_x2.stride_2d = ${x2_stride_w_byte};
+  DMA_copy_x2.stride_1d = ${x2_stride_c_byte};
   DMA_copy_x2.dir = 1;
   DMA_copy_x2.tid = dma_id;
 
@@ -191,14 +191,14 @@ void ${func_name}(
       // additionally overlap by padding for the first tile after a border one
       //this because in the first tile we use less pixels from x_buffer, since we have the ones of padding
 
-      DMA_copy_x.ext = dory_get_tile_3d(l2_x, _i_h_load, _i_w_load, _i_nif_load, ${x_tile_size_h}, ${x_tile_size_w}, ${x_tile_size_nif}, ${x_w}, ${nif},  ${conv_overlap1}, ${conv_overlap2},0, 0, 0, 0, ${x_data_size_byte});
+      DMA_copy_x.ext = dory_get_tile_3d(l2_x, _i_h_load, _i_w_load, _i_nif_load, ${x_tile_size_h}, ${x_tile_size_w}, ${x_tile_size_nif}, ${x_w}, ${x_root_channels},  ${conv_overlap1}, ${conv_overlap2},0, 0, 0, 0, ${x_data_size_byte});
       DMA_copy_x.loc = (l1_buffer + ${l1_x_offset}) + db_x;
       DMA_copy_x.number_of_2d_copies = x_tile_size_h;
       DMA_copy_x.number_of_1d_copies = x_tile_size_w;
       DMA_copy_x.length_1d_copy = x_length_nif_byte;
       dory_dma_memcpy_async(&DMA_copy_x);
 
-      DMA_copy_x2.ext = dory_get_tile_3d(l2_x2, _i_h_load, _i_w_load, _i_nif_load, ${x_tile_size_h}, ${x_tile_size_w}, ${x_tile_size_nif}, ${x_w}, ${nif},  ${conv_overlap1}, ${conv_overlap2},0, 0, 0, 0, ${x_data_size_byte2});
+      DMA_copy_x2.ext = dory_get_tile_3d(l2_x2, _i_h_load, _i_w_load, _i_nif_load, ${x_tile_size_h}, ${x_tile_size_w}, ${x_tile_size_nif}, ${x_w}, ${x2_root_channels},  ${conv_overlap1}, ${conv_overlap2},0, 0, 0, 0, ${x_data_size_byte2});
       DMA_copy_x2.loc = (l1_buffer + ${l1_x2_offset}) + db_x;
       DMA_copy_x2.number_of_2d_copies = x_tile_size_h;
       DMA_copy_x2.number_of_1d_copies = x_tile_size_w;
@@ -262,7 +262,7 @@ void ${func_name}(
     dory_dma_barrier(&DMA_copy_x);
     dory_dma_barrier(&DMA_copy_x2);
     // copying output back to L2
-    DMA_copy_y.ext = dory_get_tile_3d(l2_y, _i_h_exec, _i_w_exec, _i_nof_exec, ${y_tile_size_h}, ${y_tile_size_w}, ${y_tile_size_nof}, ${y_w}, ${nof}, 0, 0, 0, 0, 0, 0, ${y_data_size_byte});
+    DMA_copy_y.ext = dory_get_tile_3d(l2_y, _i_h_exec, _i_w_exec, _i_nof_exec, ${y_tile_size_h}, ${y_tile_size_w}, ${y_tile_size_nof}, ${y_w}, ${node.y_root_channels if hasattr(node, 'y_root_channels') else nof}, 0, 0, 0, 0, 0, 0, ${y_data_size_byte});
     DMA_copy_y.loc = (l1_buffer + ${l1_y_offset}) + db_y;
     DMA_copy_y.number_of_2d_copies = y_tile_size_h;
     DMA_copy_y.number_of_1d_copies = y_tile_size_w;

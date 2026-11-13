@@ -1,11 +1,12 @@
 """
 Correctness of the ALADIN flow (QONNX frontend -> PULP_gvsoc with L3, PULP_L2 without, mixed-sw) on every model in
---models (default models/). Run inside the devcontainer, from the repo root:
+--models (default models/). Run in the Docker image (./aladin-docker.sh pytest ...), from the repo root:
 
     pytest -n 8                     # everything, GVSoC included, on 8 parallel workers (pytest-xdist)
     pytest -m "not gvsoc"           # code generation + simulator vs QONNX only (minutes)
-    pytest -k "resnet and p0"       # a subset; p0, p1, p2 are the notebook's meta_platforms
+    pytest -k "resnet and p0"       # a subset; p0, p1, p2 are scripts/experiment.py's platforms 1, 2, 3
     pytest tests --models DIR       # other models (pytest 7 reads conftest options only with `tests` given)
+    pytest tests --board -m board   # on the ZCU102 (FPGA programmed, PULP in its boot ROM); not with -n
 
 The oracle is dory/Utils/integer_reference.py: its simulation of the frontend graph must agree with QONNX, and
 the generated app must reproduce it bit-exact, layer by layer, on GVSoC.
@@ -15,19 +16,28 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 from copy import deepcopy
 from importlib import import_module
+from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 from qonnx.core.modelwrapper import ModelWrapper
 from qonnx.core.onnx_exec import execute_onnx
 from qonnx.transformation.infer_shapes import InferShapes
 
 from dory.Frontend_frameworks.QONNX.Parser import onnx_manager as frontend
+from dory.Hardware_targets.PULP.Common.memory_plan import check as check_plan, plan_activations
 from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import l1_stacks_bytes
+from dory.Hardware_targets.PULP.Common.views import DATA_MOVEMENT_LAYERS, resolve_views
+from dory.Hardware_targets.PULP.PULP_L2.HW_Parser import NotSchedulable
 from dory.Utils.core_utilization import utilization
-from dory.Utils.gvsoc import l2_buffer_offset, measure_code_reserve, run_gvsoc
+from dory.Parsers.Parser_HW_to_C import Parser_HW_to_C
+from dory.Utils.gvsoc import (
+    l2_buffer_offset, l2_footprint, measure_code_reserve, measure_program_size, run_board, run_gvsoc,
+)
 from dory.Utils.integer_reference import check_output, set_checksums, simulate, write_input
 
 # as in notebooks/aladin.ipynb (dory_config, meta_platforms)
@@ -40,6 +50,8 @@ PLATFORMS = [
 platforms = pytest.mark.parametrize("platform", PLATFORMS, ids=["p0", "p1", "p2"])
 BOARD = PLATFORMS[0]        # PULP on the ZCU102: 8 cores, 64 KB L1, 512 KB L2, no L3 (PULP_L2 target)
 TARGETS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dory", "Hardware_targets", "PULP")
+# model_zoo's untrained toy models for concat / split / shuffle (export_toy.py); kept out of the default --models
+TOY_MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "toy")
 
 # every requant is exact up to 2^-31 (Jacob et al. fixed point); QONNX computes in float32, so a value within
 # its rounding noise of x.5 can round the other way (mobilenet_v1_case 1: one conv element at .500001)
@@ -109,6 +121,27 @@ def test_codegen(model, platform, tmp_path):
     assert "cluster_task.nb_cores = NUM_CORES;" in network_c
 
 
+def test_concat_needs_same_quantization(tmp_path):
+    """
+    A concat only moves integers when its inputs are quantized the same way: with one input on its own scale the
+    frontend refuses it, instead of concatenating integers that mean different values.
+    """
+    source = os.path.join(TOY_MODELS, "ToyConcat_8bit.onnx")
+    if not os.path.exists(source):
+        pytest.skip(f"no {source} (model_zoo: export_toy.py)")
+    mw = ModelWrapper(source)
+    concat = next(n for n in mw.graph.node if n.op_type == "Concat")
+    quant = mw.find_producer(concat.input[1])
+    assert quant.op_type == "Quant"
+    scale = np.asarray(mw.get_initializer(quant.input[1]))
+    quant.input[1] = mw.make_new_valueinfo_name()               # its own scale, no longer the shared one
+    mw.set_initializer(quant.input[1], (scale * 2).astype(np.float32))
+    model = str(tmp_path / "ToyConcat_rescaled.onnx")
+    mw.save(model)
+    with pytest.raises(NotImplementedError, match="quantized differently"):
+        frontend(model, dict(CONFIG)).full_graph_parsing()
+
+
 @pytest.mark.parametrize("num_cores", [1, 3, 16])
 def test_cluster_sizes(smallest_model, num_cores):
     """The PULP cluster has 2, 4 or 8 cores: DORY rejects any other num_cores instead of tiling for it."""
@@ -147,37 +180,407 @@ def test_measured_code_reserve(model, tmp_path):
 @pytest.mark.gvsoc
 def test_gvsoc_l2(model, tmp_path):
     """
-    The L2-only app (PULP_L2, what the ZCU102 runs) is bit-exact on GVSoC, and its static activation buffer is
-    exactly the peak the allocator reaches (PULP_L2.C_Parser.l2_activation_peak replays network.c).
+    The L2-only app (PULP_L2, what the ZCU102 runs) is bit-exact on GVSoC, with every layer's tensors where the
+    static memory plan put them (Common/memory_plan.py; no allocator at run time).
     """
-    graph, tensors = generate(model, BOARD, tmp_path, "PULP_L2")
     try:
+        graph, tensors = generate(model, BOARD, tmp_path, "PULP_L2")
         stdout = run_gvsoc(str(tmp_path / "app"), BOARD["num_cores"])
+    except NotSchedulable as e:             # activations + weights + input exceed the L2, refused before building
+        pytest.skip(f"does not fit the 512 KB L2 without L3: {str(e)[:80]}")
     except RuntimeError as e:
         if "overflowed" in str(e):          # linker: code + constants + input + activations exceed the L2
             pytest.skip("does not fit the 512 KB L2 without L3")
         raise
     failures = check_output(stdout, graph, tensors)
     assert not failures, "\n".join(failures)
-    peak, size = map(int, re.search(r"DORY L2 buffer peak: (\d+) of (\d+) bytes", stdout).groups())
-    assert peak == size, f"the allocator peaked at {peak} B, DORY sized the buffer to {size} B"
+
+
+def test_memory_plan(model, tmp_path):
+    """
+    The L2-only target's static memory plan matches the graph, recomputed here: every layer's inputs were produced
+    by an earlier layer and are still alive when it runs, its output is born there, the network output lives to the
+    end; no two tensors alive together share bytes (memory_plan.check); main.c's buffer is exactly the plan.
+    """
+    try:
+        generate(model, BOARD, tmp_path, "PULP_L2")
+    except NotSchedulable as e:
+        pytest.skip(f"does not fit the 512 KB L2 without L3: {str(e)[:80]}")
+    graph = frontend(model, dict(CONFIG)).full_graph_parsing()
+    hw_parser = import_module("dory.Hardware_targets.PULP.PULP_L2.HW_Parser").onnx_manager
+    manager = hw_parser(deepcopy(graph), config_file=dict(CONFIG), **BOARD)
+    hw = manager.full_graph_parsing()
+    plan = plan_activations(hw, manager.views)
+    root = lambda t: manager.views[t].root if t in manager.views else t     # channel views live in their root
+    for i, node in enumerate(hw):
+        out = plan.tensors[root(node.output_index)]
+        if node.output_index in manager.views:      # a part of a concat: its root is born at its first part
+            assert out.first <= i <= out.last
+        else:
+            assert out.first == i
+        for t in node.input_indexes:
+            if root(t) in plan.tensors:     # not the network input, which is outside the buffer
+                tensor = plan.tensors[root(t)]
+                assert tensor.first < i <= tensor.last, f"layer {i} reads {t}, not alive then"
+    assert plan.tensors[hw[-1].output_index].last == len(hw)
+    check_plan(plan)
+    main_c = (tmp_path / "app" / "src" / "main.c").read_text()
+    assert int(re.search(r"l2_buffer\[(\d+)\]", main_c).group(1)) == plan.size
 
 
 @pytest.mark.gvsoc
-def test_l2_out_of_memory(smallest_model, tmp_path):
+def test_program_reserve(smallest_model, tmp_path):
     """
-    One byte less than the computed peak and the allocator stops the app with an error instead of returning NULL
-    (which corrupted memory and hung): the peak is tight and the out-of-memory path works.
+    The schedulability check of the L2-only target accounts for the whole L2:
+    - DORY's data as the check counts it (activation plan + weights + input) is exactly what the build puts in L2
+      for it (the Weights_*, L2_input_h, l2_buffer arrays of the ELF);
+    - with the program measured on a build (measure_program_size) in the config, an L2 one byte smaller than
+      activations + weights + input + program is refused before building, and the exact size is accepted.
     """
-    l2_parser = import_module("dory.Hardware_targets.PULP.PULP_L2.C_Parser").C_Parser
+    generate(smallest_model, BOARD, tmp_path / "build", "PULP_L2")
+    used, dory = l2_footprint(str(tmp_path / "build" / "app"), BOARD["num_cores"])
+    graph = frontend(smallest_model, dict(CONFIG)).full_graph_parsing()
+    hw_parser = import_module("dory.Hardware_targets.PULP.PULP_L2.HW_Parser").onnx_manager
+    hw = hw_parser(deepcopy(graph), config_file=dict(CONFIG), **BOARD).full_graph_parsing()
+    weights = sum(Parser_HW_to_C.weights_bytes(n).size for n in hw)
+    inputs = int(hw[0].tiling_dimensions["L2"]["input_activation_memory"])
+    assert dory == hw[0].activation_buffer_size + weights + inputs, f"ELF {dory} B vs the check's DORY data"
 
-    class ShortBuffer(l2_parser):
-        def l2_buffer_size(self):
-            return super().l2_buffer_size() - 1
+    program = measure_program_size(str(tmp_path / "build" / "app"), BOARD["num_cores"], slack=0)
+    assert used - dory <= program < used - dory + 1024              # rounded up to 1 KB, no slack
+    config = {**CONFIG, "program reserved space": program}
+    total = hw[0].activation_buffer_size + weights + inputs + program
+    with pytest.raises(NotSchedulable, match=f"program {program} B"):
+        generate(smallest_model, {**BOARD, "L2_capacity": total - 1}, tmp_path / "short", "PULP_L2", config=config)
+    generate(smallest_model, {**BOARD, "L2_capacity": total}, tmp_path / "exact", "PULP_L2", config=config)
 
-    generate(smallest_model, BOARD, tmp_path, "PULP_L2", c_parser=ShortBuffer)
-    with pytest.raises(RuntimeError, match="DORY L2 buffer out of memory"):
-        run_gvsoc(str(tmp_path / "app"), BOARD["num_cores"])
+
+def test_not_schedulable(smallest_model, tmp_path):
+    """
+    With less L2 than activations + weights + input, generation refuses the network, naming the layer where memory
+    is fullest, instead of producing an app that cannot run.
+    """
+    with pytest.raises(NotSchedulable, match="not schedulable in 16000 B of L2.*fullest at layer"):
+        generate(smallest_model, {**BOARD, "L2_capacity": 16000}, tmp_path, "PULP_L2")
+
+
+# Concat / Split / ChannelShuffle without spare buffers (Common/views.py), on model_zoo's toy models
+TOYS = [f"{name}_{bits}" for name in ("ToyConcat", "ToySplit", "ToyShuffle", "ToyShuffleV2", "ToyShuffleNetV2")
+        for bits in ("8bit", "4bit")]
+# 2 cores and 12 KB of L1: the toys' 32x32 layers no longer fit L1 whole (4-bit ones neither), they move several
+# tiles over the views, the shuffles several row tiles
+TILED = {"num_cores": 2, "L1_capacity": 12000, "L2_capacity": 256000}
+
+
+def toy(name):
+    path = os.path.join(TOY_MODELS, f"{name}.onnx")
+    if not os.path.exists(path):
+        pytest.skip(f"no {path} (model_zoo: export_toy.py)")
+    return path
+
+
+def l2_hw_graph(model, platform=BOARD):
+    """The PULP_L2 HW graph of a model and its HW parser (whose .views are the channel views)."""
+    graph = frontend(model, dict(CONFIG)).full_graph_parsing()
+    manager = import_module("dory.Hardware_targets.PULP.PULP_L2.HW_Parser").onnx_manager(
+        deepcopy(graph), config_file=dict(CONFIG), **platform)
+    return manager.full_graph_parsing(), manager
+
+
+def test_views():
+    """
+    ToySplit on PULP_L2: Split and Concat leave the graph. The two halves of the stem output are views of it at
+    channels 0 and 8; the branch convs write their outputs into the concat's root at channels 0 and 8, and the
+    layers get the root's channel count for their DMA strides; the plan places the roots, with each view at its
+    root's address plus its byte offset, and its check (views inside their roots) passes.
+    """
+    hw, manager = l2_hw_graph(toy("ToySplit_8bit"))
+    views, plan = manager.views, plan_activations(hw, manager.views)
+    assert not [n.name for n in hw if n.name in ("Concat", "Split")]
+    stem, left, right, mix = hw[0], hw[1], hw[2], hw[3]
+    halves = [views[t] for t in (left.input_indexes[0], right.input_indexes[0])]
+    assert [(v.root, v.offset, v.channels, v.root_channels) for v in halves] == \
+           [(stem.output_index, 0, 8, 16), (stem.output_index, 8, 8, 16)]
+    parts = [views[n.output_index] for n in (left, right)]
+    concat = parts[0].root
+    assert [(v.root, v.offset) for v in parts] == [(concat, 0), (concat, 8)] and mix.input_indexes == [concat]
+    assert (left.x_root_channels, right.x_root_channels, left.y_root_channels, right.y_root_channels) == (16,) * 4
+    assert not hasattr(stem, "y_root_channels") and not hasattr(mix, "x_root_channels")     # whole tensors
+    assert right.plan_input_offsets == [plan.offsets[stem.output_index] + 8]                 # 8 channels x 8 bits
+    assert right.plan_output_offset == plan.offsets[concat] + 8 and left.plan_output_offset == plan.offsets[concat]
+    assert right.view_in == [(8, 16)] and right.view_out == (8, 16) and mix.view_in == [(0, 0)]
+    check_plan(plan)
+    # the root lives from its first part's layer to its reader
+    assert (plan.tensors[concat].first, plan.tensors[concat].last) == (1, 3)
+
+
+def test_shufflenet_unit_in_place():
+    """
+    ToyShuffleV2 on PULP_L2, no copy anywhere: both shuffles run in place (their output is their input's bytes),
+    and the stride-1 unit runs in the stem's buffer: the split's left half stays where the stem wrote it, the
+    branch's last conv writes into the right half (dead once the branch's first conv has read it), the shuffle
+    reorders that buffer. The plan's views lie in their roots (check).
+    """
+    hw, manager = l2_hw_graph(toy("ToyShuffleV2_8bit"))
+    views, plan = manager.views, plan_activations(hw, manager.views)
+    assert [n.name for n in hw if n.name in DATA_MOVEMENT_LAYERS] == ["ChannelShuffle", "ChannelShuffle"]
+    shuffles = [n for n in hw if n.name == "ChannelShuffle"]
+    assert all(s.plan_input_offsets == [s.plan_output_offset] for s in shuffles)
+    stem, branch_in, branch_out = hw[0], hw[1], hw[3]
+    buffer = views[stem.output_index].root
+    assert views[branch_in.input_indexes[0]].root == buffer and views[branch_in.input_indexes[0]].offset == 8
+    assert views[branch_out.output_index].root == buffer and views[branch_out.output_index].offset == 8
+    assert views[shuffles[0].input_indexes[0]].root == buffer
+    check_plan(plan)
+
+
+@pytest.mark.gvsoc
+@pytest.mark.parametrize("platform", [BOARD, TILED], ids=["board", "tiled"])
+@pytest.mark.parametrize("name", TOYS)
+def test_views_gvsoc(name, platform, tmp_path):
+    """
+    Concat / Split / ChannelShuffle are bit-exact on GVSoC (PULP_L2): every layer's input and output checksum,
+    computed on the view's strided bytes, and the final output. On TILED, some layer reading or writing a view, or
+    a shuffle, moves several L1 tiles, i.e. the tile addresses in the root and the row tiles are exercised too.
+    """
+    hw, _ = l2_hw_graph(toy(name), platform)
+    involved = [n for n in hw if hasattr(n, "x_root_channels") or hasattr(n, "y_root_channels") or
+                n.name in DATA_MOVEMENT_LAYERS]
+    assert involved, "no layer reads or writes a channel view, no data movement layer"
+    if platform is TILED and all(n.tiling_dimensions["L1"]["output_dimensions"] ==
+                                 n.tiling_dimensions["L2"]["output_dimensions"] for n in involved):
+        pytest.skip("every layer with a view still fits L1 whole: nothing more than on the board platform")
+    graph, tensors = generate(toy(name), platform, tmp_path, "PULP_L2")
+    stdout = run_gvsoc(str(tmp_path / "app"), platform["num_cores"])
+    failures = check_output(stdout, graph, tensors)
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.gvsoc
+@pytest.mark.parametrize("platform", [BOARD, TILED], ids=["board", "tiled"])
+@pytest.mark.parametrize("bits", ["8bit", "4bit"])
+def test_fallbacks_gvsoc(bits, platform, tmp_path, monkeypatch):
+    """
+    The fallbacks are bit-exact on GVSoC too: ToyShuffleV2 with every Concat input copied (Copy layers, writing
+    into the concat's channels) and every shuffle out of place, forced.
+    """
+    import dory.Hardware_targets.PULP.PULP_L2.HW_Parser as l2_parser
+    graph = frontend(toy(f"ToyShuffleV2_{bits}"), dict(CONFIG)).full_graph_parsing()
+    copies = {(n.output_index, p) for n in graph if n.name == "Concat" for p in range(len(n.input_indexes))}
+    out_of_place = {n.output_index for n in graph if n.name == "ChannelShuffle"}
+    monkeypatch.setattr(l2_parser, "resolve_views", lambda g: resolve_views(g, copies, out_of_place))
+    hw, _ = l2_hw_graph(toy(f"ToyShuffleV2_{bits}"), platform)
+    assert [n.name for n in hw].count("Copy") == 4
+    assert all(s.plan_input_offsets != [s.plan_output_offset] for s in hw if s.name == "ChannelShuffle")
+    graph, tensors = generate(toy(f"ToyShuffleV2_{bits}"), platform, tmp_path, "PULP_L2")
+    stdout = run_gvsoc(str(tmp_path / "app"), platform["num_cores"])
+    failures = check_output(stdout, graph, tensors)
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.gvsoc
+@pytest.mark.parametrize("fallbacks", [False, True], ids=["in-place", "fallbacks"])
+def test_single_buffer_gvsoc(fallbacks, tmp_path, monkeypatch):
+    """
+    With no room in L1 for a second tile, ChannelShuffle and Copy run single buffered, one row per tile, and stay
+    bit-exact on GVSoC (ToyShuffleV2: in-place shuffles, or every Concat input copied and every shuffle out of place).
+    """
+    from dory.Hardware_targets.PULP.Common.Tiler.tiler_data_movement import Tiler_DataMovement_PULP
+    import dory.Hardware_targets.PULP.PULP_L2.HW_Parser as l2_parser
+
+    def one_row_short_of_double(tiler):         # the L1 for 2 single-buffered rows, minus a byte
+        node = tiler.HW_node
+        row = node.input_dimensions[1] * node.input_channels * node.input_activation_bits // 8
+        return (2 if node.name == "ChannelShuffle" else 1) * 2 * row - 1
+    monkeypatch.setattr(Tiler_DataMovement_PULP, "_available_l1_memory", one_row_short_of_double)
+    if fallbacks:
+        graph = frontend(toy("ToyShuffleV2_8bit"), dict(CONFIG)).full_graph_parsing()
+        copies = {(n.output_index, p) for n in graph if n.name == "Concat" for p in range(len(n.input_indexes))}
+        out_of_place = {n.output_index for n in graph if n.name == "ChannelShuffle"}
+        monkeypatch.setattr(l2_parser, "resolve_views", lambda g: resolve_views(g, copies, out_of_place))
+    hw, _ = l2_hw_graph(toy("ToyShuffleV2_8bit"))
+    moving = [n for n in hw if n.name in DATA_MOVEMENT_LAYERS]
+    assert moving and all(n.double_buffering == 1 for n in moving)
+    assert all(n.tiling_dimensions["L1"]["input_dimensions"][1] == 1 for n in moving)
+    graph, tensors = generate(toy("ToyShuffleV2_8bit"), BOARD, tmp_path, "PULP_L2")
+    stdout = run_gvsoc(str(tmp_path / "app"), BOARD["num_cores"])
+    failures = check_output(stdout, graph, tensors)
+    assert not failures, "\n".join(failures)
+
+
+def _node(name, inputs, output, in_out, bits=8, **attributes):
+    """A DORY node as resolve_views sees it: in_out = (input, output) channels, 4x4 pixels."""
+    return SimpleNamespace(name=name, input_indexes=inputs, output_index=output, input_channels=in_out[0],
+                           output_channels=in_out[1], input_dimensions=[4, 4], output_dimensions=[4, 4],
+                           input_activation_bits=bits, output_activation_bits=bits, **attributes)
+
+
+SPLIT_INTO_CONCAT = [   # ShuffleNetV2's stride-1 unit: one half of a split goes straight into a concat
+    _node("Convolution", ["in"], "a", (3, 16)), _node("Split", ["a"], "l", (16, 8), start=0, end=8),
+    _node("Split", ["a"], "r", (16, 8), start=8, end=16), _node("Convolution", ["r"], "b1", (8, 8)),
+    _node("Convolution", ["b1"], "b", (8, 8)), _node("Concat", ["l", "b"], "c", (8, 16), channels=[8, 8]),
+    _node("Convolution", ["c"], "out", (16, 4))]
+
+
+@pytest.mark.parametrize("graph, copies, placed", [
+    # b over the split's right half, dead once the branch's first conv has read it: no copy, one buffer
+    (SPLIT_INTO_CONCAT, 0, {"l": ("a", 0), "r": ("a", 8), "b": ("a", 8), "c": ("a", 0)}),
+    # ... not with a one-conv branch: that conv would write over the half it is reading
+    (SPLIT_INTO_CONCAT[:3] + [_node("Convolution", ["r"], "b", (8, 8))] + SPLIT_INTO_CONCAT[5:],
+     1, {"b": ("c", 8), "r": ("a", 8)}),
+    # ... nor if the right half is read after b is written: the left half is copied into a buffer of c's own
+    (SPLIT_INTO_CONCAT[:6] + [_node("Convolution", ["r"], "r2", (8, 16)), _node("Addition", ["c", "r2"], "out", (16, 16))],
+     1, {"b": ("c", 8), "r": ("a", 8)}),
+    # one tensor in two concats: the second concat overlaps the first, a copy of a at its end ([a | b | a copy])
+    ([_node("Convolution", ["in"], "a", (3, 8)), _node("Convolution", ["a"], "b", (8, 8)),
+      _node("Concat", ["a", "b"], "c", (8, 16), channels=[8, 8]), _node("Concat", ["b", "a"], "d", (8, 16), channels=[8, 8]),
+      _node("Addition", ["c", "d"], "out", (16, 16))],
+     1, {"c": ("buffer d", 0), "d": ("buffer d", 8), "a_copy_d_1": ("buffer d", 16)}),
+    # the network input is not in the buffers: copied into the concat
+    ([_node("Convolution", ["in"], "a", (3, 3)), _node("Concat", ["in", "a"], "c", (3, 6), channels=[3, 3]),
+      _node("Convolution", ["c"], "out", (6, 4))],
+     1, {"in_copy_c_0": ("c", 0), "a": ("c", 3)}),
+    ([_node("Convolution", ["in"], "a", (3, 8)), _node("Concat", ["a", "a"], "c", (8, 16), channels=[8, 8]),
+      _node("Convolution", ["c"], "out", (16, 4))],
+     1, {"a": ("c", 0), "a_copy_c_1": ("c", 8)}),
+    # a shuffle runs in place...
+    ([_node("Convolution", ["in"], "a", (3, 8)), _node("ChannelShuffle", ["a"], "s", (8, 8), groups=2),
+      _node("Convolution", ["s"], "out", (8, 4))],
+     0, {"s": ("a", 0)}),
+    # ... unless its input is read after it
+    ([_node("Convolution", ["in"], "a", (3, 8)), _node("ChannelShuffle", ["a"], "s", (8, 8), groups=2),
+      _node("Convolution", ["s"], "b", (8, 8)), _node("Addition", ["a", "b"], "out", (8, 8))],
+     0, {"s": ("s", 0), "a": ("a", 0)}),
+], ids=["split-into-concat", "one-conv-branch", "half-read-later", "two-concats", "network-input",
+        "twice-in-a-concat", "shuffle", "shuffle-input-read-later"])
+def test_views_resolved(graph, copies, placed):
+    """
+    Where every tensor lands ((root, first channel)) and how many Copy layers that takes; the result has no two
+    writes on the same bytes while the first one's values are still read (the resolver's own check, run again).
+    """
+    executed, views = resolve_views(graph)
+    assert [n.name for n in executed].count("Copy") == copies
+    assert {t: (views[t].root, views[t].offset) for t in placed} == placed
+    assert not [n.name for n in executed if n.name in ("Concat", "Split")]
+
+
+@pytest.mark.parametrize("graph, error", [
+    # 3 channels of 4 bits: the second part would start in the middle of a byte
+    ([_node("Convolution", ["in"], "a", (3, 3), bits=4), _node("Convolution", ["in"], "b", (3, 5), bits=4),
+      _node("Concat", ["a", "b"], "c", (3, 8), bits=4, channels=[3, 5]), _node("Convolution", ["c"], "out", (8, 4), bits=4)],
+     "whole bytes"),
+    ([_node("Split", ["in"], "l", (8, 4), start=0, end=4), _node("Convolution", ["l"], "out", (4, 4))],
+     "network input cannot be split"),
+    ([_node("Convolution", ["in"], "a", (3, 8)), _node("Convolution", ["in"], "b", (3, 8)),
+      _node("Concat", ["a", "b"], "out", (8, 16), channels=[8, 8])],
+     "network output must be a layer's own output"),
+], ids=["half-byte-offset", "network-input-split", "network-output-concat"])
+def test_views_refused(graph, error):
+    """What no placement covers is refused, not miscompiled."""
+    with pytest.raises(NotImplementedError, match=error):
+        resolve_views(graph)
+
+
+def test_views_l3_refused(tmp_path):
+    """The L3 target (PULP_gvsoc) refuses Concat / Split: only PULP_L2 places them as views."""
+    with pytest.raises(NotImplementedError, match="PULP.PULP_L2 only"):
+        frontend_graph = frontend(toy("ToySplit_8bit"), dict(CONFIG)).full_graph_parsing()
+        import_module("dory.Hardware_targets.PULP.PULP_gvsoc.HW_Parser").onnx_manager(
+            frontend_graph, config_file=dict(CONFIG), **BOARD).full_graph_parsing()
+
+
+@pytest.mark.gvsoc
+def test_prints_outside_measurements(tmp_path):
+    """
+    The app prints nothing between two measured layers (network.c keeps the results and prints them after the last
+    layer): with every layer checked and a perf line per layer, ToyShuffleNetV2 sums within 0.2% of the cycles of the
+    same network measured with no print at all. With the prints between layers it was 0.9% more on GVSoC, 3.2% on the
+    board: a printf evicts the layers' code from the instruction cache, and the board's UART transfer overlaps.
+    """
+    model = toy("ToyShuffleNetV2_8bit")
+    graph = frontend(model, dict(CONFIG)).full_graph_parsing()
+    tensors = simulate(graph, write_input(graph, str(tmp_path / "ref"), model))
+    C_Parser = import_module("dory.Hardware_targets.PULP.PULP_L2.C_Parser").C_Parser
+    cycles = {}
+    for verbose, perf in (("Check_all+Perf_final", "Yes"), ("Perf_final", "No")):
+        hw, _ = l2_hw_graph(model)
+        set_checksums(hw, tensors)
+        app = str(tmp_path / f"app_{perf}")
+        C_Parser(hw, dict(CONFIG), verbose_level=verbose, perf_layer=perf, precision_library="mixed-sw",
+                 app_directory=app, model_dir=str(tmp_path / "ref"), n_inputs=1, **BOARD).full_graph_parsing()
+        stdout = run_gvsoc(app, BOARD["num_cores"])
+        if perf == "Yes":
+            assert not check_output(stdout, graph, tensors)
+            cycles[perf] = sum(int(line.split(",")[3]) for line in stdout.splitlines() if line.startswith("PERF_LOG"))
+        else:
+            assert "PERF_LOG" not in stdout
+            cycles[perf] = int(re.findall(r"num cycles: (\d+)", stdout)[-1])     # print_perf("Final", ...)
+    assert abs(cycles["Yes"] - cycles["No"]) <= 0.002 * cycles["No"], cycles
+
+
+@pytest.mark.gvsoc
+def test_experiment_script(smallest_model, tmp_path):
+    """
+    scripts/experiment.py, the flow the plots read, on one model and two platforms with the default --verbose
+    (Perf_final, measurement only: bit-exactness is the other tests' job): writes notebooks/plot.ipynb's CSVs, with
+    their names and columns.
+    """
+    name = os.path.basename(smallest_model)[:-len(".onnx")]
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "experiment.py")
+    subprocess.run([sys.executable, script, "--model", name, "--models-dir", os.path.dirname(smallest_model),
+                    "--platform", "1", "3", "--output", "out"], check=True, cwd=tmp_path)
+    assert {"Op.", "MACs", "Memory", "BOPs", "implementation"} <= set(pd.read_csv(tmp_path / "out" / f"STEP1_{name}.csv"))
+    for p in (1, 3):
+        assert list(pd.read_csv(tmp_path / "out" / f"STEP2_{name}_platform {p}_latency.csv")) == ["name", "latency"]
+        measured = pd.read_csv(tmp_path / "out" / f"STEP3_paltform {p}_{name}.csv")
+        assert list(measured) == ["layer_name", "MACs", "num_cycles", "MAC_per_cycle", "num_cores", "L1_mem",
+                                  "L2_mem", "L1_tiling", "L2_tiling"]
+        assert len(measured) > 0 and (measured["num_cycles"] > 0).all()
+        assert (measured["num_cores"] == PLATFORMS[p - 1]["num_cores"]).all()
+
+
+@pytest.mark.board
+def test_board(smallest_model, tmp_path):
+    """
+    On PULP on the ZCU102, runs back to back without CPU_RESET, all bit-exact: after a run the app returns to the UART
+    boot ROM by itself (the next load only works if it did), and network.c resets the cluster before opening it (the
+    next program would otherwise wake the cluster cores in the previous program's overwritten runtime loop and hang):
+    normal -> debug -> normal (different binaries) -> normal (the same one). Needs pulp-zcu102's bitstream with the
+    pulp_soc patch 0002 (cluster->SoC CDC reset).
+    """
+    graph, tensors = generate(smallest_model, BOARD, tmp_path, "PULP_L2")
+    for make_args in ("", "DEBUG=1", "", ""):
+        stdout = run_board(str(tmp_path / "app"), BOARD["num_cores"], make_args=make_args)
+        failures = check_output(stdout, graph, tensors)
+        assert not failures, f"make {make_args}:\n" + "\n".join(failures)
+
+
+@pytest.mark.board
+@pytest.mark.parametrize("name", TOYS)
+def test_views_board(name, tmp_path):
+    """
+    Concat / Split / ChannelShuffle on PULP on the ZCU102, bit-exact layer by layer: strided DMA into and out of
+    channel views, in-place shuffles, ShuffleNetV2's unit in one buffer, on the real cluster DMA and L2.
+    """
+    graph, tensors = generate(toy(name), BOARD, tmp_path, "PULP_L2")
+    stdout = run_board(str(tmp_path / "app"), BOARD["num_cores"])
+    failures = check_output(stdout, graph, tensors)
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.board
+@pytest.mark.parametrize("bits", ["8bit", "4bit"])
+def test_fallbacks_board(bits, tmp_path, monkeypatch):
+    """The fallbacks on the ZCU102: ToyShuffleV2 with every Concat input copied and every shuffle out of place."""
+    import dory.Hardware_targets.PULP.PULP_L2.HW_Parser as l2_parser
+    graph = frontend(toy(f"ToyShuffleV2_{bits}"), dict(CONFIG)).full_graph_parsing()
+    copies = {(n.output_index, p) for n in graph if n.name == "Concat" for p in range(len(n.input_indexes))}
+    out_of_place = {n.output_index for n in graph if n.name == "ChannelShuffle"}
+    monkeypatch.setattr(l2_parser, "resolve_views", lambda g: resolve_views(g, copies, out_of_place))
+    graph, tensors = generate(toy(f"ToyShuffleV2_{bits}"), BOARD, tmp_path, "PULP_L2")
+    stdout = run_board(str(tmp_path / "app"), BOARD["num_cores"])
+    failures = check_output(stdout, graph, tensors)
+    assert not failures, "\n".join(failures)
 
 
 @pytest.mark.gvsoc
