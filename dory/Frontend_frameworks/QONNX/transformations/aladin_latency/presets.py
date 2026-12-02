@@ -43,8 +43,6 @@ def prepare_pulp_hw_spec(
             "push_cycles": 2,
             "barrier_call_cycles": 4,
             "bandwidth_efficiency": 0.90,
-            "pessimistic_bandwidth_efficiency": 0.80,
-            "pessimistic_startup_factor": 1.15,
         }
     )
 

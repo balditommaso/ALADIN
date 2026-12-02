@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from math import ceil
+
+import numpy as np
 from typing import Any, Dict, List, Mapping, Union
 
 from ..config import AutoSpecConfig
-from ..descriptors import BankAccessPattern, DMATransferSpec, KernelComputeSpec, L1RegionSpec, NodeExecutionSpec, PartitionStrategy
+from ..descriptors import DMATransferSpec, KernelComputeSpec, L1RegionSpec, NodeExecutionSpec, PartitionStrategy
 from ..utils import align_up, nonnegative_int
 
 
@@ -98,7 +100,23 @@ def make_pulp_conv_kernel_spec(
         flag_batch_norm=flag_batch_norm,
         has_bias=nonnegative_int(getattr(node, 'bias_memory', 0)) > 0,
         partition_strategy=partition_strategy,
+        weight_zero_fraction=weight_zero_fraction(node),
+        input_zero_fraction=float(getattr(node, 'input_zero_fraction', 0.0) or 0.0),
     )
+
+
+def weight_zero_fraction(node: Any) -> float:
+    """the share of zero weights of the layer, from its packed weights (8 / b_w values per byte, the first in the low
+    bits); 0 when the node carries none"""
+    weights = getattr(node, 'weights', None)
+    if not isinstance(weights, dict) or weights.get('value') is None:
+        return 0.0
+    packed = np.asarray(weights['value']).astype(np.uint8).ravel()
+    bits = int(getattr(node, 'weight_bits', 8) or 8)
+    if packed.size == 0:
+        return 0.0
+    values = np.stack([(packed >> (bits * i)) & ((1 << bits) - 1) for i in range(8 // bits)])
+    return float((values == 0).mean())
 
 
 def make_single_tile_dory_conv_spec(
@@ -108,13 +126,6 @@ def make_single_tile_dory_conv_spec(
     l1_offsets: Union[Mapping[str, int], None] = None,
     flag_relu: bool = True,
     flag_batch_norm: bool = False,
-    weight_correlation: float = 0.9,
-    input_correlation: float = 0.2,
-    im2col_correlation: float = 0.1,
-    output_correlation: float = 0.1,
-    bias_correlation: float = 0.8,
-    lut_correlation: float = 0.75,
-    lut_effective_banks: int = 4,
 ) -> NodeExecutionSpec:
 
     kernel = make_pulp_conv_kernel_spec(
@@ -266,88 +277,10 @@ def make_single_tile_dory_conv_spec(
             lut_bytes,
         )
 
-    patterns: List[BankAccessPattern] = [
-        BankAccessPattern(
-            name="input_feature_map_reads",
-            component="input_reads",
-            correlation=input_correlation,
-            region_name="input",
-            access_width_bytes=4,
-            access_stride_bytes=max(1, input_pixel_bytes),
-        ),
-
-        BankAccessPattern(
-            name="private_im2col_writes",
-            component="im2col_writes",
-            correlation=im2col_correlation,
-            region_name="im2col",
-            access_width_bytes=4,
-            access_stride_bytes=4,
-        ),
-
-        BankAccessPattern(
-            name="private_im2col_reads",
-            component="im2col_reads",
-            correlation=im2col_correlation,
-            region_name="im2col",
-            access_width_bytes=4,
-            access_stride_bytes=4,
-        ),
-
-        BankAccessPattern(
-            name="shared_weight_reads",
-            component="weight_reads",
-            correlation=weight_correlation,
-            broadcast_eligible=True,
-            region_name="weights",
-            access_width_bytes=4,
-            access_stride_bytes=4,
-        ),
-
-        BankAccessPattern(
-            name="output_writes",
-            component="output_writes",
-            correlation=output_correlation,
-            region_name="output",
-            access_width_bytes=1,
-            access_stride_bytes=max(1, output_pixel_bytes),
-        ),
-    ]
-
-    if bias_bytes:
-        patterns.append(
-            BankAccessPattern(
-                name="shared_bias_reads",
-                component="bias_reads",
-                correlation=bias_correlation,
-                broadcast_eligible=True,
-                region_name="bias",
-                access_width_bytes=4,
-                access_stride_bytes=4,
-            )
-        )
-
-    # NEW: this is the important LUT conflict model.
-    if is_lut and lut_bytes:
-        patterns.append(
-            BankAccessPattern(
-                name="lut_table_reads",
-                component="lut_reads",
-                requester_scope="active_cores",
-                correlation=lut_correlation,
-                region_name="lut",
-                access_width_bytes=1,
-                access_stride_bytes=1,
-                effective_banks_override=lut_effective_banks,
-                broadcast_eligible=False,
-            )
-        )
-
     return NodeExecutionSpec(
         dma_transfers=tuple(transfers),
         compute_kernel=kernel,
         l1_regions=regions,
-        bank_access_patterns=tuple(patterns),
         total_tiles=1,
         team_barriers_outside_kernel=4,
         team_barriers_inside_kernel=1,
@@ -366,11 +299,6 @@ def make_single_tile_dory_depthwise_spec(
     l1_offsets: Union[Mapping[str, int], None] = None,
     flag_relu: bool = True,
     flag_batch_norm: bool = False,
-    weight_correlation: float = 0.10,
-    input_correlation: float = 0.10,
-    im2col_correlation: float = 0.05,
-    output_correlation: float = 0.05,
-    bias_correlation: float = 0.10,
 ) -> NodeExecutionSpec:
     kernel = make_pulp_conv_kernel_spec(
         node,
@@ -432,80 +360,10 @@ def make_single_tile_dory_depthwise_spec(
             'bias', offsets.get('bias', 0), bias_bytes
         )
 
-    patterns: List[BankAccessPattern] = [
-        BankAccessPattern(
-            name='depthwise_input_reads',
-            component='input_reads',
-            correlation=input_correlation,
-            region_name='input',
-            access_width_bytes=4,
-            access_stride_bytes=4,
-        ),
-        BankAccessPattern(
-            name='depthwise_im2col_writes',
-            component='im2col_writes',
-            correlation=im2col_correlation,
-            region_name='im2col',
-            access_width_bytes=4,
-            access_stride_bytes=4,
-        ),
-        BankAccessPattern(
-            name='depthwise_im2col_reads',
-            component='im2col_reads',
-            correlation=im2col_correlation,
-            region_name='im2col',
-            access_width_bytes=4,
-            access_stride_bytes=4,
-        ),
-        BankAccessPattern(
-            name='depthwise_packed_weight_reads',
-            component='weight_reads',
-            correlation=weight_correlation,
-            region_name='weights',
-            access_width_bytes=1,
-            access_stride_bytes=1,
-        ),
-        BankAccessPattern(
-            name='depthwise_weight_unpack_writes',
-            component='weight_unpack_writes',
-            correlation=im2col_correlation,
-            region_name='wt_buffer',
-            access_width_bytes=1,
-            access_stride_bytes=1,
-        ),
-        BankAccessPattern(
-            name='depthwise_weight_buffer_reads',
-            component='weight_buffer_reads',
-            correlation=im2col_correlation,
-            region_name='wt_buffer',
-            access_width_bytes=4,
-            access_stride_bytes=4,
-        ),
-        BankAccessPattern(
-            name='depthwise_output_writes',
-            component='output_writes',
-            correlation=output_correlation,
-            region_name='output',
-            access_width_bytes=1,
-            access_stride_bytes=max(1, kernel.output_channels),
-        ),
-    ]
-    if bias_bytes:
-        patterns.append(
-            BankAccessPattern(
-                name='depthwise_bias_reads',
-                component='bias_reads',
-                correlation=bias_correlation,
-                region_name='bias',
-                access_width_bytes=1,
-                access_stride_bytes=1,
-            )
-        )
     return NodeExecutionSpec(
         dma_transfers=tuple(transfers),
         compute_kernel=kernel,
         l1_regions=regions,
-        bank_access_patterns=tuple(patterns),
         total_tiles=1,
         team_barriers_outside_kernel=4,
         team_barriers_inside_kernel=1,

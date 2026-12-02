@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
-from .calibration import FamilyCalibrator, process_calibrated
-from .config import AutoSpecConfig, ExecutionConfig, KernelCostModel, PessimismConfig, TilingModelConfig
+from .characterization import Characterization, load_characterization
+from .config import AutoSpecConfig, ControlCostModel, ExecutionConfig, KernelCostModel, LinkModel, TilingModelConfig
 from .descriptors import PartitionMode
 from .engine import process
-from .reporting import print_pessimistic_latencies
+from .reporting import print_latencies
 
 
 @dataclass
@@ -21,41 +22,42 @@ class LatencyEstimator:
     """
 
     hw_spec: Mapping[str, Any]
+    links: Mapping[str, LinkModel]
     execution: ExecutionConfig = field(default_factory=lambda: ExecutionConfig(num_cores=8))
     auto_spec: AutoSpecConfig = field(default_factory=AutoSpecConfig)
     kernel_cost: KernelCostModel = field(default_factory=KernelCostModel)
-    pessimism: PessimismConfig = field(default_factory=PessimismConfig)
+    control_cost: ControlCostModel = field(default_factory=ControlCostModel)
     tiling: TilingModelConfig = field(default_factory=TilingModelConfig)
     peak_key: str = "8bits"
     partition_mode: PartitionMode = "implementation_exact"
-    kernel_calibration_scales: Mapping[str, float] = field(default_factory=dict)
-    global_calibration_scale: float = 1.0
 
     @classmethod
-    def simple(
+    def from_characterization(
         cls,
         hw_spec: Mapping[str, Any],
+        characterization: Union[str, Path, Characterization],
         *,
-        num_cores: int = 8,
+        num_cores: int,
         generated_code_dir: Optional[Union[str, Path]] = None,
-        parse_generated_code: bool = True,
-        pessimism: Optional[PessimismConfig] = None,
-        kernel_cost: Optional[KernelCostModel] = None,
-        tiling: Optional[TilingModelConfig] = None,
     ) -> "LatencyEstimator":
-        """Create an estimator using the recommended defaults."""
+        """
+        The estimator of a platform instance: hw_spec is DORY's hardware description (memory sizes, peak MAC/cycle),
+        characterization its latency-model constants (characterization.py: a name in characterization/, a path, or
+        a loaded one); generated_code_dir the generated layer sources, read for kernels, tiles and L1 offsets.
+        """
+        c = characterization if isinstance(characterization, Characterization) \
+            else load_characterization(characterization)
+        hw = deepcopy(dict(hw_spec))
+        hw.setdefault("compute_model", {}).update({"peak_scope": "cluster", "reference_cores": c.reference_cores})
         return cls(
-            hw_spec=hw_spec,
+            hw_spec=hw,
+            links=c.links,
             execution=ExecutionConfig(num_cores=num_cores),
-            auto_spec=AutoSpecConfig(
-                generated_code_dir=generated_code_dir,
-                parse_generated_code=(
-                    parse_generated_code and generated_code_dir is not None
-                ),
-            ),
-            pessimism=pessimism or PessimismConfig(),
-            kernel_cost=kernel_cost or KernelCostModel(),
-            tiling=tiling or TilingModelConfig(),
+            auto_spec=AutoSpecConfig(generated_code_dir=generated_code_dir,
+                                     parse_generated_code=generated_code_dir is not None),
+            control_cost=c.control,
+            kernel_cost=c.kernels,
+            tiling=c.tiling,
         )
 
     def process(
@@ -68,50 +70,14 @@ class LatencyEstimator:
             graph=graph,
             hw_spec=self.hw_spec,
             execution=self.execution,
+            links=self.links,
             auto_spec=self.auto_spec,
             measured_cycles=measured_cycles,
             kernel_cost=self.kernel_cost,
-            pessimism=self.pessimism,
+            control_cost=self.control_cost,
             tiling=self.tiling,
             peak_key=self.peak_key,
             partition_mode=self.partition_mode,
-            kernel_calibration_scales=self.kernel_calibration_scales,
-            global_calibration_scale=self.global_calibration_scale,
-        )
-
-    def process_calibrated(
-        self,
-        graph: Sequence[Any],
-        *,
-        measured_cycles: Optional[Mapping[str, int]] = None,
-        measurements_csv: Optional[Any] = None,
-        calibrator: Optional[FamilyCalibrator] = None,
-        calibration_path: Optional[Any] = None,
-        fit_calibration: bool = False,
-        save_calibration_path: Optional[Any] = None,
-        conservative_quantile: float = 0.90,
-        minimum_safety_factor: float = 1.05,
-    ):
-        return process_calibrated(
-            graph=graph,
-            hw_spec=self.hw_spec,
-            execution=self.execution,
-            auto_spec=self.auto_spec,
-            measured_cycles=measured_cycles,
-            measurements_csv=measurements_csv,
-            calibrator=calibrator,
-            calibration_path=calibration_path,
-            fit_calibration=fit_calibration,
-            save_calibration_path=save_calibration_path,
-            conservative_quantile=conservative_quantile,
-            minimum_safety_factor=minimum_safety_factor,
-            kernel_cost=self.kernel_cost,
-            pessimism=self.pessimism,
-            tiling=self.tiling,
-            peak_key=self.peak_key,
-            partition_mode=self.partition_mode,
-            kernel_calibration_scales=self.kernel_calibration_scales,
-            global_calibration_scale=self.global_calibration_scale,
         )
 
     @staticmethod
@@ -121,7 +87,7 @@ class LatencyEstimator:
         include_total: bool = False,
         frequency_hz: Optional[float] = None,
     ) -> None:
-        print_pessimistic_latencies(
+        print_latencies(
             results,
             include_total=include_total,
             frequency_hz=frequency_hz,

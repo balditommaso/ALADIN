@@ -4,6 +4,20 @@ from .DORY_node import DORY_node
 from .Layer_node import Layer_node
 
 
+def lut_bytes(input_bits: int, weight_bits: int, input_signed: bool) -> int:
+    """
+    Bytes of the product LUT of pulp-nn-mixed's LUT kernels (paper Eq. 1, LUTMem = N_x N_w L_p): int16 entries
+    |x|*|w|, indexed by operand magnitude (the kernel restores the sign), N_w = 2^(L_w-1)+1 signed-weight magnitudes,
+    N_x = 2^L_x unsigned or 2^(L_x-1)+1 signed activation magnitudes. One table for all channels and cores.
+    """
+    if input_bits <= 0 or weight_bits <= 0:
+        raise ValueError("LUT precisions must be positive")
+    input_entries = (1 << (input_bits - 1)) + 1 if input_signed else 1 << input_bits
+    weight_entries = (1 << (weight_bits - 1)) + 1
+    return input_entries * weight_entries * 2
+
+
+
 class HW_node(DORY_node):
 
     Tiler = None
@@ -87,15 +101,10 @@ class HW_node(DORY_node):
                     / 8
                 )
                 
-                lut_dim = 0
+                lut_dim = 0                      # bytes, like the other *_memory entries
                 if self.implementation == "lut" and (level - 1) == 1:
-                    lut_dim = (
-                        2 ** (
-                            self.weight_bits 
-                            + self.input_activation_bits
-                            ) 
-                        * self.bias_bits
-                    )
+                    lut_dim = lut_bytes(self.input_activation_bits, self.weight_bits,
+                                        self.input_activation_type == "int")
                 self.tiling_dimensions[f"L{level-1}"]["lut_memory"] = lut_dim
                 
             else:

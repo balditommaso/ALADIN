@@ -235,6 +235,15 @@ void ${prefix}network_run_cluster(void *args)
   int weight_l_cnt = 0; 
   for (int i = 0; i < ${len(DORY_HW_graph)}; i++)
   {
+% if 'Yes' in performance or 'Perf_final' in verbose_level:
+    // BEGIN perf measurement: the layer's whole iteration, i.e. everything the layer costs: on the L3 target also
+    // the L3 -> L2 preload of its weights and the residual save / restore after it (the latency model counts the
+    // same transfers); the checksums of Check_all / Last builds are paused out
+    pi_perf_conf(1 << PI_PERF_CYCLES);
+    pi_perf_reset();
+    pi_perf_stop();
+    pi_perf_start();
+% endif
 % if l3_supported:
     // allocate speace for the output
     L2_output = dmalloc(activations_out_size[i], !dir);
@@ -260,6 +269,9 @@ void ${prefix}network_run_cluster(void *args)
 % endif
 % if 'Check_all' in verbose_level and render_checksum:
 #ifdef VERBOSE
+% if 'Yes' in performance or 'Perf_final' in verbose_level:
+    pi_perf_stop();
+% endif
 % if l3_supported:
     checked_in[i] = L3_input_layers[i] == 1 ? 0 : (i == 0 || branch_change[i-1] == 0) ? 1 : 2;
     checked_w[i] = allocate_layer[i] == 1;
@@ -272,6 +284,9 @@ void ${prefix}network_run_cluster(void *args)
 % endif
     if (checked_in[i] == 1 && checked_w[i])
       sum_w[i] = checksum_sum(L2_weights, weights_size[i], 0, 0);
+% if 'Yes' in performance or 'Perf_final' in verbose_level:
+    pi_perf_start();
+% endif
 #endif
 % endif
     // struct with pointers for the executor
@@ -289,27 +304,8 @@ void ${prefix}network_run_cluster(void *args)
       .out_shift = (unsigned int) out_shift_vector[i],
       .layer_id = i
     };
-% if 'Yes' in performance or 'Perf_final' in verbose_level:
-    // BEGIN perf measurement
-    pi_perf_conf(1 << PI_PERF_CYCLES);
-    pi_perf_reset();
-    pi_perf_stop();
-    pi_perf_start();
-% endif
-
     // layer execution
     ${prefix}execute_layer_fork((void *) &largs);
-
-% if 'Yes' in performance or 'Perf_final' in verbose_level:
-    // END performance measurements
-    pi_perf_stop();
-    perf_cyc =  pi_perf_read(PI_PERF_CYCLES);
-    ${prefix}cycle_network_execution += perf_cyc;
-% endif
-
-% if 'Yes' in performance:
-    layer_cycles[i] = perf_cyc;
-% endif
 
     // 3-way swap: the old output is the new input
     asm volatile("": : :"memory");
@@ -320,6 +316,9 @@ void ${prefix}network_run_cluster(void *args)
     asm volatile("": : :"memory");
 
 #ifdef VERBOSE
+% if ('Yes' in performance or 'Perf_final' in verbose_level) and (('Check_all' in verbose_level and render_checksum) or 'Last' in verbose_level):
+    pi_perf_stop();
+% endif
 % if 'Check_all' in verbose_level and render_checksum:
 % if l3_supported:
     checked_out[i] = L3_output_layers[i] != 1;
@@ -333,6 +332,9 @@ void ${prefix}network_run_cluster(void *args)
     if (i == ${len(DORY_HW_graph) - 1})     // after the last layer: nothing measured follows
       checksum_report("final layer", checksum_sum(L2_output, activations_out_size[i], 0, 0),
                       activations_out_checksum[i][exec]);
+% endif
+% if ('Yes' in performance or 'Perf_final' in verbose_level) and (('Check_all' in verbose_level and render_checksum) or 'Last' in verbose_level):
+    pi_perf_start();
 % endif
 #endif
 
@@ -390,6 +392,15 @@ void ${prefix}network_run_cluster(void *args)
        L3_weights_curr += L3_weights_size[weight_l_cnt++];
     // change direction of the double buffer
     dir = !dir;
+% endif
+% if 'Yes' in performance or 'Perf_final' in verbose_level:
+    // END perf measurement
+    pi_perf_stop();
+    perf_cyc = pi_perf_read(PI_PERF_CYCLES);
+    ${prefix}cycle_network_execution += perf_cyc;
+% endif
+% if 'Yes' in performance:
+    layer_cycles[i] = perf_cyc;
 % endif
   }
   // every layer's results, in the order they used to be printed per layer, now that no layer runs any more

@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Optional
 
-from .calibration import get_pessimistic_cycles
 
 def format_summary(result: Mapping[str, Any]) -> str:
-    """Return only the final pessimistic latency for concise notebook output."""
-    return f"{result['name']}: {int(result['pessimistic_cycles']):,} cycles"
+    """Return only the latency estimate of one node."""
+    return f"{result['name']}: {int(result['cycles']):,} cycles"
 
 
 def format_diagnostics(result: Mapping[str, Any]) -> str:
@@ -17,31 +16,18 @@ def format_diagnostics(result: Mapping[str, Any]) -> str:
         f"Model: {result['compute'].get('model', 'unknown')}",
         f"Cores: {result['num_cores']}",
         f"Lower bound: {result['lower_bound_cycles']:,} cycles",
-        f"Expected: {result['expected_cycles']:,} cycles",
-        f"Pessimistic: {result['pessimistic_cycles']:,} cycles",
+        f"Estimate: {result['cycles']:,} cycles",
     ]
     if measured is not None:
         lines.append(f"Measured: {measured:,} cycles")
-        lines.append(
-            f"Pessimistic/measured: "
-            f"{result['diagnostics']['pessimistic_ratio_to_measured']:.3f}"
-        )
+        lines.append(f"Estimate/measured: {result['diagnostics']['ratio_to_measured']:.3f}")
     if result['warnings']:
         lines.append('Warnings:')
         lines.extend(f'  - {warning}' for warning in result['warnings'])
     return '\n'.join(lines)
 
 
-def format_pessimistic(result: Mapping[str, Any]) -> str:
-    """Return only the final pessimistic latency for one node."""
-
-    return "%s: %d cycles" % (
-        result["name"],
-        get_pessimistic_cycles(result),
-    )
-
-
-def print_pessimistic_latencies(
+def print_latencies(
     results: Iterable[Mapping[str, Any]],
     *,
     include_total: bool = False,
@@ -51,10 +37,10 @@ def print_pessimistic_latencies(
 
     result_list = list(results)
     for result in result_list:
-        print(format_pessimistic(result))
+        print(format_summary(result))
 
     if include_total:
-        total_cycles = sum(get_pessimistic_cycles(result) for result in result_list)
+        total_cycles = sum(int(result['cycles']) for result in result_list)
         if frequency_hz is None:
             print("Total: %d cycles" % total_cycles)
         else:
@@ -62,4 +48,3 @@ def print_pessimistic_latencies(
                 raise ValueError("frequency_hz must be positive")
             total_ms = total_cycles / float(frequency_hz) * 1e3
             print("Total: %d cycles (%.3f ms)" % (total_cycles, total_ms))
-

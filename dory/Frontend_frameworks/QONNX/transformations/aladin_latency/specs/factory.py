@@ -61,11 +61,6 @@ def build_execution_spec_automatically(node: Any, config: AutoSpecConfig) -> Tup
                 l1_offsets=offsets,
                 flag_relu=flag_relu,
                 flag_batch_norm=flag_batch_norm,
-                weight_correlation=config.depthwise_weight_correlation,
-                input_correlation=config.depthwise_input_correlation,
-                im2col_correlation=config.depthwise_im2col_correlation,
-                output_correlation=config.depthwise_output_correlation,
-                bias_correlation=config.depthwise_weight_correlation,
             )
         else:
             spec = make_single_tile_dory_conv_spec(
@@ -74,11 +69,6 @@ def build_execution_spec_automatically(node: Any, config: AutoSpecConfig) -> Tup
                 l1_offsets=offsets,
                 flag_relu=flag_relu,
                 flag_batch_norm=flag_batch_norm,
-                weight_correlation=config.weight_correlation,
-                input_correlation=config.input_correlation,
-                im2col_correlation=config.im2col_correlation,
-                output_correlation=config.output_correlation,
-                bias_correlation=config.bias_correlation,
             )
 
         total_tiles = source_meta.total_tiles or 1

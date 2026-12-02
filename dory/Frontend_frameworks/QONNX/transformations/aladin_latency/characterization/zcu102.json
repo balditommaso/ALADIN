@@ -1,0 +1,76 @@
+{
+  "description": "PULP (pulp-open, 8 cores) on the ZCU102 FPGA: the constants of ALADIN's latency model (Supplementary Section B). Links from scripts/characterize.py --target board (no L3); kernels fitted on the board starting from the GVSoC fit (scripts/characterize.py --kernels).",
+  "cluster": {
+    "reference_cores": 8
+  },
+  "links": {
+    "L2->L1": {
+      "bandwidth_bytes_per_cycle": 7.538,
+      "setup_cycles": 0,
+      "issue_cycles": 61,
+      "wait_cycles": 18
+    },
+    "L1->L2": {
+      "bandwidth_bytes_per_cycle": 7.321,
+      "setup_cycles": 1,
+      "issue_cycles": 59,
+      "wait_cycles": 18
+    }
+  },
+  "control": {
+    "layer_fixed_overhead_cycles": 521,
+    "kernel_launch_cycles": 34,
+    "team_barrier_cycles": 16,
+    "dma_allocate_cycles": 3,
+    "dma_free_cycles": 27
+  },
+  "kernels": {
+    "conv_mac_w8": 0.421,
+    "conv_mac_w4": 1.209,
+    "conv_mac_w2": 1.668,
+    "conv_single_mac_w8": 0.98,
+    "conv_single_mac_w4": 2.22,
+    "conv_single_mac_w2": 3.063,
+    "conv_im2col_row": 151.639,
+    "conv_output": 43.461,
+    "conv_call": 2952.785,
+    "lut_lookup": 15.823,
+    "lut_nonzero": 11.319,
+    "depthwise_mac_w8": 2.421,
+    "depthwise_mac_w4": 2.679,
+    "depthwise_mac_w2": 2.612,
+    "depthwise_strip_element": 6.512,
+    "depthwise_column": 91.215,
+    "depthwise_output": 18.504,
+    "depthwise_call": 6646.069,
+    "linear_mac_w8": 1.571,
+    "linear_mac_w4": 3.257,
+    "linear_mac_w2": 3.203,
+    "linear_output": 29.509,
+    "linear_call": 1609.677,
+    "pool_element_8bit": 2.01,
+    "pool_element_subbyte": 3.993,
+    "pool_window": 39.461,
+    "pool_call": 737.599,
+    "requant_pool_compare_8bit": 3.742,
+    "requant_pool_compare_subbyte": 2.585,
+    "requant_pool_output": 30.384,
+    "requant_pool_call": 1104.506,
+    "add_value_8bit": 20.157,
+    "add_value_subbyte": 32.057,
+    "add_call": 281.823,
+    "shuffle_cycles_per_channel_8bit": 4.0,
+    "shuffle_cycles_per_channel_subbyte": 14.0,
+    "shuffle_pixel_overhead_cycles": 6.0,
+    "mac_fallback_factor": 1.25,
+    "grouped_fallback_efficiency": 0.45
+  },
+  "tiling": {
+    "enabled": true,
+    "level_name": "L1",
+    "compute_mode": "shape_aware",
+    "unknown_geometry_dma_redundancy_factor": 1.05,
+    "max_dma_redundancy_factor": 2.0,
+    "use_generated_tile_count_first": true
+  }
+}

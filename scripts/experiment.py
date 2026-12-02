@@ -18,7 +18,9 @@ import csv
 import glob
 import json
 import os
+import shutil
 import sys
+import time
 import traceback
 from copy import deepcopy
 from importlib import import_module
@@ -70,6 +72,7 @@ def step2(model_path, platform, args):
     graph = frontend(model_path, config).full_graph_parsing()
     tensors = simulate(graph, write_input(graph, REF_DIR, model_path))
     hw_graph = generate(graph, tensors, args.hardware, config, platform, args.verbose)
+    args.config = config
     if not args.no_fit_reserve:
         if args.hardware == "PULP_L2":
             config["program reserved space"] = measure_program_size(
@@ -81,53 +84,34 @@ def step2(model_path, platform, args):
     return graph, tensors, hw_graph
 
 
-def rt_family(node, r):
-    family = alm.classify_node(node, r)
-    if str(getattr(node, "implementation", "")).lower() == "lut":
-        return "lut"
-    k = list(getattr(node, "kernel_shape", [1, 1]) or [1, 1])
-    s = list(getattr(node, "strides", [1, 1]) or [1, 1])
-    if family == "standard_conv":
-        if k == [1, 1]:
-            return "conv_1x1"
-        return "conv_spatial_downsample" if any(x > 1 for x in s) else "conv_spatial"
-    if family == "depthwise_conv":
-        return "depthwise_downsample" if any(x > 1 for x in s) else "depthwise"
-    return family
-
-
-def step3(name, p, hw_graph, platform, args, measured_path):
-    """Latency estimate per layer; with measurements of an earlier run, scaled per layer family (x1.02 reserve)."""
-    with open(os.path.join(ROOT, "dory", "Hardware_targets", "PULP", args.hardware, "HW_description.json")) as f:
+def estimate(hw_graph, hardware, platform, characterization, code_dir):
+    """the analytical latency estimate of every layer, its calibration family and the target (a STEP2 table)"""
+    with open(os.path.join(ROOT, "dory", "Hardware_targets", "PULP", hardware, "HW_description.json")) as f:
         raw_hw_spec = json.load(f)
     raw_hw_spec["memory"]["L1"]["dimension"] = int(platform["L1_capacity"])
     raw_hw_spec["memory"]["L2"]["dimension"] = int(platform["L2_capacity"])
-    # the notebook's path, kept as it was: the generated sources are in ./application/src (left for the latency work)
-    estimator = alm.LatencyEstimator.simple(alm.prepare_pulp_hw_spec(raw_hw_spec), num_cores=platform["num_cores"],
-                                            generated_code_dir="./application/DORY_network/src")
-    estimator.tiling = alm.TilingModelConfig(
-        enabled=True, level_name="L1", compute_mode="full_layer", edge_tile_safety_factor=1.0,
-        unknown_geometry_compute_factor=1.0, unknown_geometry_dma_redundancy_factor=1.05,
-        max_dma_redundancy_factor=2.0, use_generated_tile_count_first=True)
+    estimator = alm.LatencyEstimator.from_characterization(raw_hw_spec, characterization,
+                                                           num_cores=platform["num_cores"], generated_code_dir=code_dir)
     results = estimator.process(hw_graph)
-    if os.path.exists(measured_path):
-        measured = pd.read_csv(measured_path).dropna(subset=["layer_name", "num_cycles"])
-        measured_cycles = dict(zip(measured["layer_name"].astype(str).str.strip(), measured["num_cycles"].astype(int)))
-        ratios = {}
-        for node, r in zip(hw_graph, results):
-            if r["name"] in measured_cycles:
-                family = rt_family(node, r)
-                ratio = measured_cycles[r["name"]] / float(r["pessimistic_cycles"])
-                ratios[family] = max(ratios.get(family, 0.0), ratio)
-        calibrated = []
-        for node, r in zip(hw_graph, results):
-            family = rt_family(node, r)
-            factor = ratios[family] * 1.02 if family in ratios else 1.0
-            calibrated.append({**r, "family": family,
-                               "calibrated_pessimistic_cycles": int(np.ceil(r["pessimistic_cycles"] * factor))})
-        results = calibrated
-    pd.DataFrame([{"name": r["name"], "latency": alm.get_pessimistic_cycles(r)} for r in results]).to_csv(
+    return pd.DataFrame([{"name": r["name"], "latency": r["cycles"], "family": alm.calibration_family(node, r),
+                          "hardware": hardware} for node, r in zip(hw_graph, results)])
+
+
+def step3(name, p, hw_graph, platform, args):
+    """
+    The analytical latency estimate of every layer (no calibration: scripts/calibrate.py fits it on measurements of
+    other configurations), with its calibration family and the target; the generated sources and the generation
+    settings are kept in <output>/apps/<model>_p<p>, to estimate again later without measuring (scripts/estimate.py).
+    """
+    characterization = "zcu102" if args.run_on == "board" else "gvsoc"
+    estimate(hw_graph, args.hardware, platform, characterization, os.path.join(APP, "src")).to_csv(
         os.path.join(args.output, f"STEP2_{name}_platform {p}_latency.csv"), index=False)
+    kept = os.path.join(args.output, "apps", f"{name}_p{p}")
+    shutil.rmtree(kept, ignore_errors=True)
+    for d in ("src", "inc"):
+        shutil.copytree(os.path.join(APP, d), os.path.join(kept, d))
+    with open(os.path.join(kept, "generation.json"), "w") as f:
+        json.dump({"hardware": args.hardware, "config": args.config, "platform": platform}, f, indent=1)
 
 
 def tile_bytes(tile):
@@ -157,14 +141,33 @@ def step4(graph, tensors, platform, args, measured_path):
                              tile_bytes(layer["Tiling_parameters"]["L2"])])
 
 
+def generate_on(model_path, platform, args):
+    """step 2 on the requested target; auto: PULP_L2, or PULP_gvsoc (L3) when the model does not fit the L2"""
+    args.hardware = args.requested_hardware
+    if args.hardware != "auto":
+        return step2(model_path, platform, args)
+    args.hardware = "PULP_L2"
+    try:
+        return step2(model_path, platform, args)
+    except Exception as l2_error:
+        if args.run_on == "board":
+            raise
+        lines = str(l2_error).splitlines()        # the reason: a schedule that does not fit, or the link's overflow
+        reason = next((line for line in lines if "overflowed by" in line or "not schedulable" in line), lines[0])
+        print(f"PULP_L2: {reason.strip()[:200]} -> PULP_gvsoc (L3)", flush=True)
+        args.hardware = "PULP_gvsoc"
+        return step2(model_path, platform, args)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", nargs="+", required=True,
                     help="model names in --models-dir (with or without .onnx), or all")
     ap.add_argument("--platform", nargs="+", type=int, choices=sorted(PLATFORMS), default=[1],
                     help="1: 8 cores, 512 KB L2; 2: 4 cores, 320 KB; 3: 2 cores, 256 KB; all with 64 KB L1")
-    ap.add_argument("--hardware", choices=["PULP_L2", "PULP_gvsoc"], default="PULP_L2",
-                    help="PULP_L2: everything in L2 (GVSoC or the board); PULP_gvsoc: L3, GVSoC only")
+    ap.add_argument("--hardware", choices=["auto", "PULP_L2", "PULP_gvsoc"], default="auto",
+                    help="PULP_L2: everything in L2 (GVSoC or the board); PULP_gvsoc: L3, GVSoC only; auto: PULP_L2 "
+                         "if the model fits, PULP_gvsoc otherwise (on the board: PULP_L2)")
     ap.add_argument("--run-on", choices=["gvsoc", "board", "none"], default="gvsoc",
                     help="step 4 on GVSoC, on the ZCU102 (PULP_L2 only), or not at all")
     ap.add_argument("--verbose", default="Perf_final",
@@ -176,8 +179,9 @@ def main():
     ap.add_argument("--output", default="./output")
     args = ap.parse_args()
     args.make_args = "DEBUG=1" if args.debug else ""
-    if args.run_on == "board" and args.hardware != "PULP_L2":
-        ap.error("--run-on board needs --hardware PULP_L2")
+    args.requested_hardware = args.hardware
+    if args.run_on == "board" and args.hardware == "PULP_gvsoc":
+        ap.error("--run-on board needs --hardware PULP_L2 (or auto)")
 
     names = sorted(os.path.basename(f)[:-5] for f in glob.glob(os.path.join(args.models_dir, "*.onnx"))) \
         if args.model == ["all"] else [m[:-5] if m.endswith(".onnx") else m for m in args.model]
@@ -186,14 +190,25 @@ def main():
     for name in names:
         model_path = os.path.join(args.models_dir, f"{name}.onnx")
         for p in args.platform:
-            print(f"\n=== {name}, platform {p} ({args.hardware}, {args.run_on})", flush=True)
+            print(f"\n=== {name}, platform {p} ({args.requested_hardware}, {args.run_on})", flush=True)
             measured_path = os.path.join(args.output, f"STEP3_paltform {p}_{name}.csv")   # sic: plot.ipynb's name
             try:
+                times = {"model": name, "platform": p}
+                started = time.perf_counter()
                 step1(model_path, name, args.output)
-                graph, tensors, hw_graph = step2(model_path, PLATFORMS[p], args)
-                step3(name, p, hw_graph, PLATFORMS[p], args, measured_path)
+                graph, tensors, hw_graph = generate_on(model_path, PLATFORMS[p], args)
+                times["generation_s"] = time.perf_counter() - started      # frontend, DORY scheduling, code
+                print(f"    target: {args.hardware}", flush=True)
+                started = time.perf_counter()
+                step3(name, p, hw_graph, PLATFORMS[p], args)
+                times["estimate_s"] = time.perf_counter() - started        # the latency model (and keeping the app)
                 if args.run_on != "none":
+                    started = time.perf_counter()
                     step4(graph, tensors, PLATFORMS[p], args, measured_path)
+                    times["measurement_s"] = time.perf_counter() - started  # build and run on GVSoC or the board
+                times["hardware"] = args.hardware
+                timing_path = os.path.join(args.output, "timing.csv")
+                pd.DataFrame([times]).to_csv(timing_path, mode="a", header=not os.path.exists(timing_path), index=False)
                 print(f"=== {name}, platform {p}: done", flush=True)
             except Exception:
                 traceback.print_exc()

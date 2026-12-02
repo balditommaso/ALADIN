@@ -142,7 +142,10 @@ def _checksum(t: np.ndarray, bits: int, signed: bool) -> int:
 
 
 def set_checksums(hw_graph, tensors: dict) -> None:
-    """Expected input/output checksums of every HW layer, looked up by tensor index (branch-safe)."""
+    """
+    Expected input/output checksums of every HW layer, looked up by tensor index (branch-safe), and the share of zero
+    values of its input (input_zero_fraction, for the latency model).
+    """
     # the Copy layers of the PULP_L2 HW parser (Common/views.py) output new tensors, with the values of the copied one
     copied = {n.output_index: n.reference_output for n in hw_graph if hasattr(n, "reference_output")}
     values = lambda t: tensors[copied.get(t, t)]
@@ -151,6 +154,8 @@ def set_checksums(hw_graph, tensors: dict) -> None:
         if hasattr(node, "input_channels_unpadded"):   # zero channels added by the HW parser (byte alignment)
             x = np.pad(x, ((0, node.input_channels - x.shape[0]), (0, 0), (0, 0)))
         node.check_sum_in = [_checksum(x, node.input_activation_bits, node.input_activation_type == "int")]
+        # the share of zero inputs on this sample: a LUT lookup skips them (the latency model's activation sparsity)
+        node.input_zero_fraction = float((x == 0).mean())
         node.check_sum_out = [_checksum(y, node.output_activation_bits, node.output_activation_type == "int")]
 
 

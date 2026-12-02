@@ -10,6 +10,7 @@ from qonnx.core.modelwrapper import ModelWrapper
 from qonnx.util.basic import get_by_name
 
 from dory.Frontend_frameworks.QONNX.transformations.base import BaseTrasformation
+from dory.Parsers.HW_node import lut_bytes
 
 
 MAX_QUANT_HOPS = 3
@@ -17,6 +18,7 @@ DEFAULT_BITWIDTH = 8
 DEFAULT_BIAS_BITWIDTH = 32
 DEFAULT_ACC_BITWIDTH = 32
 QUANT_OPS = {"Quant", "Trunc"}
+DYADIC_MULTIPLIER_BITWIDTH = 32         # L_M0, the integer multiplier of dyadic scaling (Section 5.3)
 
 
 @dataclass(frozen=True)
@@ -102,6 +104,12 @@ def find_upstream_quant(
     max_hops: int = MAX_QUANT_HOPS,
 ) -> Optional[str]:
     """Return the bitwidth initializer of the closest upstream quantizer."""
+    node = _upstream_quant_node(model, tensor_name, max_hops)
+    return None if node is None else node.input[3]
+
+
+def _upstream_quant_node(model: ModelWrapper, tensor_name: str, max_hops: int = MAX_QUANT_HOPS) -> Optional[NodeProto]:
+    """the closest upstream quantizer with a bit-width input"""
     current_tensor = tensor_name
     visited = set()
 
@@ -115,13 +123,19 @@ def find_upstream_quant(
             return None
 
         if node.op_type in QUANT_OPS and len(node.input) > 3:
-            return node.input[3]
+            return node
 
         if not node.input:
             return None
         current_tensor = node.input[0]
 
     return None
+
+
+def _upstream_signed(model: ModelWrapper, tensor_name: str) -> bool:
+    """signedness of a tensor, from its quantizer (Quant's `signed`; signed if unknown)"""
+    node = _upstream_quant_node(model, tensor_name)
+    return node is None or _int_attribute(node, "signed", 1) == 1
 
 
 def find_downstream_quant(
@@ -152,6 +166,26 @@ def find_downstream_quant(
     return None
 
 
+MAC_OPS = {"Conv", "Gemm", "MatMul", "Matmul"}
+
+
+def _edge_bitwidth(model: ModelWrapper, tensor_name: str, default: int = DEFAULT_BITWIDTH) -> int:
+    """
+    Bit-width of an edge as its producer writes it: a quantizer its L_y, a MAC operator its L_acc accumulator
+    (Eq. 4), an Add one bit more than its widest input (Section 5.5), any other operator its first input's.
+    """
+    node = model.find_producer(tensor_name)
+    if node is None:
+        return int(default)
+    if node.op_type in QUANT_OPS and len(node.input) > 3:
+        return _initializer_scalar(model, node.input[3])
+    if node.op_type in MAC_OPS:
+        return DEFAULT_ACC_BITWIDTH
+    if node.op_type == "Add":
+        return max(_edge_bitwidth(model, x, default) for x in node.input) + 1
+    return _edge_bitwidth(model, node.input[0], default)
+
+
 def _upstream_bitwidth(model: ModelWrapper, tensor_name: str, default: int = DEFAULT_BITWIDTH) -> int:
     initializer_name = find_upstream_quant(model, tensor_name)
     if initializer_name is None:
@@ -173,27 +207,15 @@ def _bias_bytes(model: ModelWrapper, node: NodeProto) -> int:
     return _tensor_bytes(bias_shape, DEFAULT_BIAS_BITWIDTH)
 
 
-def _lut_bytes(input_bitwidth: int, weight_bitwidth: int, output_bitwidth: int) -> int:
-    entries = 1 << (int(input_bitwidth) + int(weight_bitwidth))
-    return _bits_to_bytes(entries, output_bitwidth)
-
-
-def _mac_bops(
-    macs: int,
-    input_bitwidth: int,
-    weight_bitwidth: int,
-    output_bitwidth: int,
-) -> int:
-    """Preserve the original gross BOP proxy for MAC-based operators."""
-    return int(
-        macs
-        * (
-            input_bitwidth * weight_bitwidth
-            + input_bitwidth
-            + weight_bitwidth
-            + output_bitwidth
-        )
-    )
+def _mac_bops(products: int, input_bitwidth: int, weight_bitwidth: int, reduction: int, lut: bool = False) -> int:
+    """
+    BOPs of `products` multiply-accumulates of dot products of length `reduction` (Baskin et al., UNIQ): L_x L_w per
+    multiplication, L_x + L_w + ceil(log2 R) per accumulation (an accumulator the R products cannot overflow).
+    Paper Eq. (6); a LUT replaces the multiplications by lookups and keeps the accumulations (Eq. bops_lut).
+    """
+    multiply = 0 if lut else input_bitwidth * weight_bitwidth
+    accumulate = input_bitwidth + weight_bitwidth + (int(reduction) - 1).bit_length()     # ceil(log2 R), R >= 1
+    return int(products * (multiply + accumulate))
 
 
 def profile_convolution(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
@@ -224,25 +246,18 @@ def profile_convolution(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
     )
     macs = C_out * H_out * W_out * C_in_group * K_h * K_w
     
+    # Eq. (2): the input plus its im2col, [C_in * K_h * K_w, H_out * W_out] (G groups of C_in / G rows: same total);
+    # a LUT conv unrolls the input the same way (pulp_nn_*_lut_* take the im2col buffer) and adds the LUT, Eq. (1)
+    total_mem += _bits_to_bytes(C_in * K_h * K_w * H_out * W_out, input_bitwidth)
     if get_implementation(node) == "lut":
-        # LUT-based implementation adds additional lookup table storage
-        total_mem += _lut_bytes(input_bitwidth, weight_bitwidth, output_bitwidth)
+        total_mem += lut_bytes(input_bitwidth, weight_bitwidth, _upstream_signed(model, node.input[0]))
         macs = 0
-    else:
-        # im2col matrix dimensions: [C_in * K_h * K_w, H_out * W_out]
-        im2col_elems = C_in * K_h * K_w * H_out * W_out
-        im2col_mem = _bits_to_bytes(im2col_elems, input_bitwidth)
-        total_mem += im2col_mem
 
     return ProfileMetrics(
         macs=int(macs),
         memory_bytes=int(total_mem),
-        bops=_mac_bops(
-            C_out * H_out * W_out * C_in_group * K_h * K_w,
-            input_bitwidth,
-            weight_bitwidth,
-            output_bitwidth,
-        ),
+        bops=_mac_bops(C_out * H_out * W_out * C_in_group * K_h * K_w, input_bitwidth, weight_bitwidth,
+                       C_in_group * K_h * K_w, lut=get_implementation(node) == "lut"),
     )
 
 
@@ -268,43 +283,35 @@ def profile_gemm(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
         + _bias_bytes(model, node)
     )
 
-    if get_implementation(node) == "lut":
-        total_mem += _lut_bytes(
-            input_bitwidth,
-            weight_bitwidth,
-            output_bitwidth,
-        )
+    products = macs
+    lut = get_implementation(node) == "lut"
+    if lut:                             # as a LUT conv (Section 5.2: a special case of it)
+        total_mem += lut_bytes(input_bitwidth, weight_bitwidth, _upstream_signed(model, node.input[0]))
+        macs = 0
 
     return ProfileMetrics(
         macs=int(macs),
         memory_bytes=int(total_mem),
-        bops=_mac_bops(
-            macs,
-            input_bitwidth,
-            weight_bitwidth,
-            output_bitwidth,
-        ),
+        bops=_mac_bops(products, input_bitwidth, weight_bitwidth, reduction_size, lut=lut),
     )
 
 
 def profile_relu(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
+    """
+    Section 5.4, Eq. (11): input and output edges at the input's width L_x (L_acc after a conv), I (L_x + 1) BOPs.
+    Tagged `thresholds`, the activation merges into the threshold quantizer it feeds (whose 2^L_y - 1 thresholds
+    implement it, as in FINN): no cost of its own, no edge of its own.
+    """
+    if get_implementation(node) == "thresholds":
+        consumer = model.find_consumer(node.output[0])
+        if consumer is None or consumer.op_type not in QUANT_OPS or get_implementation(consumer) != "thresholds":
+            raise ValueError(f"{node.name or node.op_type}: a threshold activation needs a threshold quantizer after it")
+        return ProfileMetrics(0, 0, 0)
     input_shape = _static_shape(model, node.input[0])
     output_shape = _static_shape(model, node.output[0])
-
-    input_bitwidth = _upstream_bitwidth(model, node.input[0])
-    output_bitwidth = _downstream_bitwidth(
-        model,
-        node.output[0],
-        default=input_bitwidth,
-    )
-
-    output_elements = _num_elements(output_shape)
-    memory_bytes = (
-        _tensor_bytes(input_shape, input_bitwidth)
-        + _tensor_bytes(output_shape, output_bitwidth)
-    )
-    bops = output_elements * (input_bitwidth + 1)
-
+    input_bitwidth = _edge_bitwidth(model, node.input[0])
+    memory_bytes = _tensor_bytes(input_shape, input_bitwidth) + _tensor_bytes(output_shape, input_bitwidth)
+    bops = _num_elements(output_shape) * (input_bitwidth + 1)
     return ProfileMetrics(0, int(memory_bytes), int(bops))
 
 
@@ -315,7 +322,7 @@ def profile_quant(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
     input_shape = _static_shape(model, node.input[0])
     output_shape = _static_shape(model, node.output[0])
 
-    input_bitwidth = _upstream_bitwidth(model, node.input[0])
+    input_bitwidth = _edge_bitwidth(model, node.input[0])     # L_acc after a conv (Eqs. 7, 8, 10)
     if len(node.input) > 3:
         output_bitwidth = _initializer_scalar(model, node.input[3])
     else:
@@ -334,7 +341,12 @@ def profile_quant(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
         + _tensor_bytes(output_shape, output_bitwidth)
     )
 
-    if get_implementation(node) == "thresholds":
+    implementation = get_implementation(node)
+    if implementation == "lut":
+        # Eq. (8): one entry per input value, one table per independently quantized channel; no BOPs
+        bops = 0
+        parameter_bytes = _bits_to_bytes((1 << input_bitwidth) * scale_count, output_bitwidth)
+    elif implementation == "thresholds":
         num_thresholds = max((1 << output_bitwidth) - 1, 0)
         search_steps = max(1, int(ceil(log2(max(num_thresholds, 2)))))
         bops = output_elements * search_steps * input_bitwidth
@@ -343,8 +355,12 @@ def profile_quant(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
             input_bitwidth,
         )
     else:
-        bops = output_elements * (2 * input_bitwidth + 5)
-        parameter_bytes = _bits_to_bytes(scale_count, 32)
+        # dyadic scaling, Supplementary Eq. (A.3): per element one L_acc x L_M0 multiplication by M_0, the rounding/offset
+        # addition on its (L_acc + L_M0)-bit product (an addition costs the width of its result, Eq. A.7), and the
+        # clipping, two L_acc-bit comparisons (the shift is rewiring); one L_M0-bit M_0 per channel
+        bops = output_elements * (input_bitwidth * DYADIC_MULTIPLIER_BITWIDTH
+                                  + (input_bitwidth + DYADIC_MULTIPLIER_BITWIDTH) + 2 * input_bitwidth)
+        parameter_bytes = _bits_to_bytes(scale_count, DYADIC_MULTIPLIER_BITWIDTH)
 
     return ProfileMetrics(
         macs=0,
@@ -377,17 +393,9 @@ def _pool_memory(
     input_shape = _static_shape(model, node.input[0])
     output_shape = _static_shape(model, node.output[0])
 
-    input_bitwidth = _upstream_bitwidth(model, node.input[0])
-    output_bitwidth = _downstream_bitwidth(
-        model,
-        node.output[0],
-        default=input_bitwidth,
-    )
-
-    memory_bytes = (
-        _tensor_bytes(input_shape, input_bitwidth)
-        + _tensor_bytes(output_shape, output_bitwidth)
-    )
+    # Section 5.6: input I L_x and output O L_x bits, pooling keeps the representation of its data
+    input_bitwidth = _edge_bitwidth(model, node.input[0])
+    memory_bytes = _tensor_bytes(input_shape, input_bitwidth) + _tensor_bytes(output_shape, input_bitwidth)
     return int(memory_bytes), int(input_bitwidth), _num_elements(output_shape)
 
 
@@ -403,33 +411,26 @@ def profile_maxpool(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
     kernel_elements = _num_elements(_pool_kernel_shape(model, node))
     memory_bytes, input_bitwidth, output_elements = _pool_memory(model, node)
 
-    comparisons_per_output = max(kernel_elements - 1, 0)
+    comparisons_per_output = max(kernel_elements - 1, 0)          # Eq. (13): O (K_w K_h - 1) L_x
     bops = output_elements * comparisons_per_output * input_bitwidth
     return ProfileMetrics(0, memory_bytes, int(bops))
 
 
 def profile_add(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
-    input_a_shape = _static_shape(model, node.input[0])
-    input_b_shape = _static_shape(model, node.input[1])
+    """
+    Section 5.5, Eq. (12): input edges at their producers' widths, the output one bit wider than the widest input
+    (L_y = L_x + 1), and I (L_x + 1) BOPs, an addition costing the width of its result
+    """
+    input_a_bitwidth = _edge_bitwidth(model, node.input[0])
+    input_b_bitwidth = _edge_bitwidth(model, node.input[1])
+    output_bitwidth = max(input_a_bitwidth, input_b_bitwidth) + 1
     output_shape = _static_shape(model, node.output[0])
-
-    input_a_bitwidth = _upstream_bitwidth(model, node.input[0])
-    input_b_bitwidth = _upstream_bitwidth(model, node.input[1])
-    output_bitwidth = _downstream_bitwidth(
-        model,
-        node.output[0],
-        default=max(input_a_bitwidth, input_b_bitwidth),
-    )
-
     memory_bytes = (
-        _tensor_bytes(input_a_shape, input_a_bitwidth)
-        + _tensor_bytes(input_b_shape, input_b_bitwidth)
+        _tensor_bytes(_static_shape(model, node.input[0]), input_a_bitwidth)
+        + _tensor_bytes(_static_shape(model, node.input[1]), input_b_bitwidth)
         + _tensor_bytes(output_shape, output_bitwidth)
     )
-
-    bits_per_add = max(input_a_bitwidth, input_b_bitwidth) + 1
-    bops = _num_elements(output_shape) * bits_per_add
-
+    bops = _num_elements(output_shape) * output_bitwidth
     return ProfileMetrics(0, int(memory_bytes), int(bops))
 
 

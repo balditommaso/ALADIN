@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from math import ceil, log2
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping
 
-from .config import DMAHardwareModel, ExecutionConfig
+from .config import ExecutionConfig, LinkModel
 from .descriptors import DMAKind, DMATransferSpec
 
 
@@ -51,24 +51,27 @@ def mchan_commands_per_core(transfer: DMATransferSpec, execution: ExecutionConfi
     return [count * transfer.submissions for count in implementation_partition_counts(work_items, execution.num_cores)]
 
 
-def estimate_dma_transfer(transfer: DMATransferSpec, execution: ExecutionConfig, dma_hw: DMAHardwareModel) -> Dict[str, Any]:
+def link_name(direction: str) -> str:
+    """the link of a transfer direction: 'L2_TO_L1' -> 'L2->L1'"""
+    source, destination = direction.split('_TO_')
+    return f'{source}->{destination}'
+
+
+def estimate_dma_transfer(transfer: DMATransferSpec, execution: ExecutionConfig, links: Mapping[str, LinkModel]) -> Dict[str, Any]:
     kind = select_dma_kind(transfer)
-    bandwidth = dma_hw.read_bandwidth_bytes_per_cycle if transfer.direction == 'L2_TO_L1' else dma_hw.write_bandwidth_bytes_per_cycle
+    link = links[link_name(transfer.direction)]
     commands_per_core = mchan_commands_per_core(transfer, execution)
     command_count = sum(commands_per_core)
     max_pushes = max(commands_per_core, default=0)
-    expected_payload = ceil(transfer.physical_bytes / (bandwidth * dma_hw.bandwidth_efficiency))
-    pessimistic_payload = ceil(transfer.physical_bytes / (bandwidth * dma_hw.pessimistic_bandwidth_efficiency))
-    expected_startup = command_count * dma_hw.transaction_startup_cycles
-    pessimistic_startup = ceil(expected_startup * dma_hw.pessimistic_startup_factor)
-    issue_cycles = max_pushes * dma_hw.push_cycles
+    payload = ceil(transfer.physical_bytes / link.bandwidth_bytes_per_cycle)
+    startup = command_count * link.setup_cycles
+    issue_cycles = max_pushes * link.issue_cycles
     internal_barriers = 0
     if execution.always_block_dma_transfers and kind in (DMAKind.THREE_D, DMAKind.HWC_TO_CHW):
         internal_barriers = max_pushes
-    barrier_cycles = (transfer.barrier_calls + internal_barriers) * dma_hw.barrier_call_cycles
-    expected_cycles = expected_payload + expected_startup + issue_cycles + barrier_cycles
-    pessimistic_cycles = pessimistic_payload + pessimistic_startup + issue_cycles + barrier_cycles
+    barrier_cycles = (transfer.barrier_calls + internal_barriers) * link.wait_cycles
+    cycles = payload + startup + issue_cycles + barrier_cycles
     logical_difference = None
     if transfer.logical_bytes is not None:
         logical_difference = transfer.physical_bytes - transfer.logical_bytes
-    return {'name': transfer.name, 'kind': kind.value, 'direction': transfer.direction, 'logical_bytes': transfer.logical_bytes, 'physical_bytes': transfer.physical_bytes, 'logical_physical_difference': logical_difference, 'mchan_transactions': command_count, 'commands_per_core': commands_per_core, 'payload_cycles_expected': expected_payload, 'payload_cycles_pessimistic': pessimistic_payload, 'startup_cycles_expected': expected_startup, 'startup_cycles_pessimistic': pessimistic_startup, 'issue_cycles': issue_cycles, 'barrier_cycles': barrier_cycles, 'expected_cycles': expected_cycles, 'pessimistic_cycles': pessimistic_cycles}
+    return {'name': transfer.name, 'kind': kind.value, 'direction': transfer.direction, 'logical_bytes': transfer.logical_bytes, 'physical_bytes': transfer.physical_bytes, 'logical_physical_difference': logical_difference, 'mchan_transactions': command_count, 'commands_per_core': commands_per_core, 'payload_cycles': payload, 'startup_cycles': startup, 'issue_cycles': issue_cycles, 'barrier_cycles': barrier_cycles, 'cycles': cycles}

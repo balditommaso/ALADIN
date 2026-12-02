@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from math import ceil
-from typing import Any, Dict, List, Literal, Mapping, Sequence, Union
+from typing import Any, Dict, List, Mapping, Sequence, Union
 
 from .config import (
     AutoSpecConfig,
+    ControlCostModel,
     ExecutionConfig,
     KernelCostModel,
-    PessimismConfig,
+    LinkModel,
     TilingModelConfig,
 )
 from .descriptors import (
@@ -20,8 +21,9 @@ from .descriptors import (
     PartitionMode,
     PoolKernelSpec,
 )
-from .dma import estimate_dma_transfer
-from .hardware import get_dma_hardware_model, get_l1_bank_model
+from .dma import estimate_dma_transfer, link_name
+from .dory_l3 import l3_requests, read_network_arrays
+from .kernels.data_movement import estimate_data_movement, is_data_movement
 from .kernels import (
     estimate_add_compute,
     estimate_compute,
@@ -35,7 +37,6 @@ from .tiling import (
     build_tile_plan,
     level_is_tiled,
     level_memory_footprint,
-    tile_regions,
     total_role_bytes,
     transfer_repetitions,
 )
@@ -49,13 +50,8 @@ def _estimate_kernel(
     hw_spec: Mapping[str, Any],
     execution: ExecutionConfig,
     cost: KernelCostModel,
-    pessimism: PessimismConfig,
-    bank_model,
-    patterns,
-    regions,
     peak_key: str,
     partition_mode: PartitionMode,
-    calibration_scale: float,
     validate_graph_macs: bool,
     warnings: List[str],
 ) -> Dict[str, Any]:
@@ -108,9 +104,8 @@ def _estimate_kernel(
                             graph_macs,
                             hw_spec,
                             execution,
-                            pessimism,
                             peak_key,
-                            calibration_scale,
+                            cost,
                         )
                     )
 
@@ -132,13 +127,8 @@ def _estimate_kernel(
             hw_spec,
             execution,
             cost,
-            bank_model,
-            patterns,
-            regions,
-            pessimism,
             peak_key,
             partition_mode,
-            calibration_scale,
         )
 
         if is_lut:
@@ -155,11 +145,6 @@ def _estimate_kernel(
             kernel,
             execution,
             cost,
-            bank_model,
-            patterns,
-            regions,
-            pessimism,
-            calibration_scale,
         )
 
     if isinstance(kernel, LinearKernelSpec):
@@ -180,12 +165,7 @@ def _estimate_kernel(
             hw_spec,
             execution,
             cost,
-            bank_model,
-            patterns,
-            regions,
-            pessimism,
             peak_key,
-            calibration_scale,
         )
 
     if isinstance(kernel, AddKernelSpec):
@@ -194,11 +174,6 @@ def _estimate_kernel(
             kernel,
             execution,
             cost,
-            bank_model,
-            patterns,
-            regions,
-            pessimism,
-            calibration_scale,
         )
 
         if compute.get("ignored_tail_values", 0):
@@ -219,8 +194,7 @@ def _estimate_kernel(
     return {
         "model": "mac_only_fallback",
         "mac_lower_bound_cycles": mac_lower,
-        "expected_cycles": ceil(mac_lower * 1.25 * calibration_scale),
-        "pessimistic_cycles": ceil(mac_lower * 1.75 * calibration_scale),
+        "cycles": ceil(mac_lower * cost.mac_fallback_factor),
         "active_cores": execution.num_cores,
         "core_results": [],
     }
@@ -249,12 +223,9 @@ def _estimate_tiled_compute(
     hw_spec: Mapping[str, Any],
     execution: ExecutionConfig,
     cost: KernelCostModel,
-    pessimism: PessimismConfig,
     tiling: TilingModelConfig,
-    bank_model,
     peak_key: str,
     partition_mode: PartitionMode,
-    calibration_scale: float,
     warnings: List[str],
 ) -> Dict[str, Any]:
     if not plan.enabled:
@@ -279,41 +250,29 @@ def _estimate_tiled_compute(
     if not plan.groups:
         result = dict(full_compute)
         result['model'] = 'tiled_count_only_' + str(full_compute.get('model', 'kernel'))
-        result['pessimistic_cycles'] = ceil(
-            float(full_compute['pessimistic_cycles'])
-            * tiling.unknown_geometry_compute_factor
-        )
         result['tiling_mode'] = 'count_only'
         result['tile_groups'] = []
         return result
 
-    expected = 0.0
-    pessimistic = 0.0
+    cycles = 0.0
     lower = 0.0
     tiled_units = 0
     details: List[Dict[str, Any]] = []
 
     for group_index, group in enumerate(plan.groups):
-        regions = tile_regions(spec.l1_regions, group)
         tile_compute = _estimate_kernel(
             group.kernel,
             node=node,
             hw_spec=hw_spec,
             execution=execution,
             cost=cost,
-            pessimism=pessimism,
-            bank_model=bank_model,
-            patterns=spec.bank_access_patterns,
-            regions=regions,
             peak_key=peak_key,
             partition_mode=partition_mode,
-            calibration_scale=calibration_scale,
             validate_graph_macs=False,
             warnings=warnings,
         )
         multiplicity = int(group.multiplicity)
-        expected += float(tile_compute['expected_cycles']) * multiplicity
-        pessimistic += float(tile_compute['pessimistic_cycles']) * multiplicity
+        cycles += float(tile_compute['cycles']) * multiplicity
         lower += float(tile_compute['mac_lower_bound_cycles']) * multiplicity
         tiled_units += _work_units(group.kernel) * multiplicity
         details.append(
@@ -322,8 +281,7 @@ def _estimate_tiled_compute(
                 'multiplicity': multiplicity,
                 'shape': dict(group.shape),
                 'role_bytes': dict(group.role_bytes),
-                'expected_cycles_per_tile': int(tile_compute['expected_cycles']),
-                'pessimistic_cycles_per_tile': int(tile_compute['pessimistic_cycles']),
+                'cycles_per_tile': int(tile_compute['cycles']),
                 'active_cores': int(tile_compute.get('active_cores', execution.num_cores)),
             }
         )
@@ -342,17 +300,13 @@ def _estimate_tiled_compute(
                     'tile compute is rescaled by %.3f.'
                     % (tiled_units, target_units, scale)
                 )
-            expected *= scale
-            pessimistic *= scale
+            cycles *= scale
             lower *= scale
-
-    pessimistic *= tiling.edge_tile_safety_factor
 
     return {
         'model': 'shape_aware_tiled_' + str(full_compute.get('model', 'kernel')),
         'mac_lower_bound_cycles': ceil(lower),
-        'expected_cycles': ceil(expected),
-        'pessimistic_cycles': ceil(pessimistic),
+        'cycles': ceil(cycles),
         'active_cores': max((item['active_cores'] for item in details), default=0),
         'core_results': [],
         'tiling_mode': 'shape_aware',
@@ -426,7 +380,7 @@ def _tile_aware_transfers(
 def _control_cycles(
     spec: NodeExecutionSpec,
     plan: TilePlan,
-    pessimism: PessimismConfig,
+    control: ControlCostModel,
 ) -> Dict[str, int]:
     if spec.compute_kernel is None:
         kernel_calls = 0
@@ -448,11 +402,11 @@ def _control_cycles(
     frees = int(spec.control_events.get('dma_frees', 0))
 
     total = (
-        pessimism.layer_fixed_overhead_cycles
-        + kernel_calls * pessimism.kernel_launch_cycles
-        + (outside_barriers + inside_barriers) * pessimism.team_barrier_cycles
-        + allocations * pessimism.dma_allocate_cycles
-        + frees * pessimism.dma_free_cycles
+        control.layer_fixed_overhead_cycles
+        + kernel_calls * control.kernel_launch_cycles
+        + (outside_barriers + inside_barriers) * control.team_barrier_cycles
+        + allocations * control.dma_allocate_cycles
+        + frees * control.dma_free_cycles
     )
     return {
         'cycles': int(total),
@@ -471,31 +425,54 @@ def process(
     hw_spec: Mapping[str, Any],
     execution: ExecutionConfig,
     *,
+    links: Mapping[str, LinkModel],
     auto_spec: Union[AutoSpecConfig, None] = None,
     measured_cycles: Union[Mapping[str, int], None] = None,
     kernel_cost: Union[KernelCostModel, None] = None,
-    pessimism: Union[PessimismConfig, None] = None,
+    control_cost: Union[ControlCostModel, None] = None,
     tiling: Union[TilingModelConfig, None] = None,
     peak_key: str = '8bits',
     partition_mode: PartitionMode = 'implementation_exact',
-    kernel_calibration_scales: Union[Mapping[str, float], None] = None,
-    global_calibration_scale: float = 1.0,
 ) -> List[Dict[str, Any]]:
-    """Estimate every graph node, including DORY L1 tile execution."""
+    """Estimate every graph node (paper Eq. 14: compute + DMA + control), including DORY L1 tile execution."""
 
     cost = kernel_cost or KernelCostModel()
-    pess = pessimism or PessimismConfig()
+    control_config = control_cost or ControlCostModel()
     tile_config = tiling or TilingModelConfig()
     auto = auto_spec or AutoSpecConfig()
-    if global_calibration_scale <= 0:
-        raise ValueError('global_calibration_scale must be positive')
 
-    dma_hw = get_dma_hardware_model(hw_spec)
-    bank_model = get_l1_bank_model(hw_spec)
     results: List[Dict[str, Any]] = []
+    # the L3 target's L3 <-> L2 requests of every layer (network.h's arrays: none on an L2-only target)
+    network_arrays = read_network_arrays(auto.generated_code_dir)
+    layer_l3_requests = (l3_requests(graph, network_arrays, execution.num_cores) if network_arrays
+                         else [[] for _ in graph])
 
-    for node in graph:
+    for layer_index, node in enumerate(graph):
         name = str(node.name)
+        if is_data_movement(node):          # ChannelShuffle / Copy: their own template, their own model
+            moved = estimate_data_movement(node, execution, links, cost, control_config)
+            l3_details = [estimate_dma_transfer(t, execution, links) for t in layer_l3_requests[layer_index]]
+            l3_cycles = sum(item['cycles'] for item in l3_details)
+            results.append({
+                'name': name,
+                'metadata_source': 'data_movement',
+                'automatic_metadata': {'kernel_name': None, 'kernel_kind': 'data_movement',
+                                       'effective_total_tiles': moved['tiles']},
+                'calibration_key': 'data_movement',
+                'num_cores': execution.num_cores,
+                'macs': 0,
+                'lower_bound_cycles': 0,
+                'cycles': ceil(moved['compute']['cycles'] + moved['dma']['cycles'] + l3_cycles
+                               + moved['control_cycles']),
+                'compute': moved['compute'],
+                'dma': moved['dma'],
+                'l3': {'transfers': l3_details, 'cycles': l3_cycles},
+                'control_cycles': moved['control_cycles'],
+                'tiling': {'runtime_total_tiles': moved['tiles']},
+                'diagnostics': {},
+                'warnings': [],
+            })
+            continue
         warnings: List[str] = []
         if not execution.is_power_of_two:
             warnings.append(
@@ -526,27 +503,17 @@ def process(
                 f'L2 tile footprint {l2_footprint} exceeds configured L2 capacity '
                 f'{l2_capacity}; graph/code may not match the hardware configuration.'
             )
-        if level_is_tiled(node, spec.compute_kernel, 'L2') and not (
-            hw_spec.get('latency_model', {}).get('dma_l3_l2')
-        ):
+        if level_is_tiled(node, spec.compute_kernel, 'L2') and network_arrays is None:
             warnings.append(
-                'The node is tiled at L2, but no latency_model.dma_l3_l2 '
-                'configuration is present. L3--L2 traffic is not included and '
-                'the estimate can remain optimistic.'
+                'The node is tiled at L2, but the generated network.h was not found: '
+                'its L3 <-> L2 traffic is not included and the estimate can remain optimistic.'
             )
 
-        calibration_key = (
+        calibration_key = (     # the kernel, read by calibration.classify_node
             spec.compute_kernel.name
             if spec.compute_kernel is not None
             else str(getattr(node, 'op_type', 'generic'))
         )
-        calibration_scale = global_calibration_scale * float(
-            (kernel_calibration_scales or {}).get(calibration_key, 1.0)
-        )
-        if calibration_scale <= 0:
-            raise ValueError(
-                f'calibration scale for kernel {calibration_key!r} must be positive'
-            )
 
         full_compute = _estimate_kernel(
             spec.compute_kernel,
@@ -554,13 +521,8 @@ def process(
             hw_spec=hw_spec,
             execution=execution,
             cost=cost,
-            pessimism=pess,
-            bank_model=bank_model,
-            patterns=spec.bank_access_patterns,
-            regions=spec.l1_regions,
             peak_key=peak_key,
             partition_mode=partition_mode,
-            calibration_scale=calibration_scale,
             validate_graph_macs=True,
             warnings=warnings,
         )
@@ -572,62 +534,47 @@ def process(
             hw_spec=hw_spec,
             execution=execution,
             cost=cost,
-            pessimism=pess,
             tiling=tile_config,
-            bank_model=bank_model,
             peak_key=peak_key,
             partition_mode=partition_mode,
-            calibration_scale=calibration_scale,
             warnings=warnings,
         )
 
         transfers = _tile_aware_transfers(spec, plan, tile_config)
         dma_details = [
-            estimate_dma_transfer(transfer, execution, dma_hw)
+            estimate_dma_transfer(transfer, execution, links)
             for transfer in transfers
         ]
-        dma_expected = sum(item['expected_cycles'] for item in dma_details)
-        dma_pessimistic_raw = sum(
-            item['pessimistic_cycles'] for item in dma_details
-        )
-        dma_pessimistic = ceil(dma_pessimistic_raw * pess.dma_safety_factor)
+        dma_cycles = sum(item['cycles'] for item in dma_details)
+        l3_details = [
+            estimate_dma_transfer(transfer, execution, links)
+            for transfer in layer_l3_requests[layer_index]
+        ]
+        l3_cycles = sum(item['cycles'] for item in l3_details)
 
-        control = _control_cycles(spec, plan, pess)
+        control = _control_cycles(spec, plan, control_config)
         control_cycles = control['cycles']
 
         lower_bound = compute['mac_lower_bound_cycles'] + sum(
             ceil(
                 item['physical_bytes']
-                / (
-                    dma_hw.read_bandwidth_bytes_per_cycle
-                    if item['direction'] == 'L2_TO_L1'
-                    else dma_hw.write_bandwidth_bytes_per_cycle
-                )
+                / links[link_name(item['direction'])].bandwidth_bytes_per_cycle
             )
             for item in dma_details
         )
-        expected_total = ceil(
-            compute['expected_cycles'] + dma_expected + control_cycles
-        )
-        pessimistic_total = ceil(
-            compute['pessimistic_cycles'] + dma_pessimistic + control_cycles
-        )
+        total = ceil(compute['cycles'] + dma_cycles + l3_cycles + control_cycles)
 
         measured = None if measured_cycles is None else measured_cycles.get(name)
         diagnostics: Dict[str, Any] = {
             'measured_cycles': measured,
-            'expected_error_cycles': None,
-            'pessimistic_error_cycles': None,
-            'expected_ratio_to_measured': None,
-            'pessimistic_ratio_to_measured': None,
+            'error_cycles': None,
+            'ratio_to_measured': None,
         }
         if measured is not None and measured > 0:
             diagnostics.update(
                 {
-                    'expected_error_cycles': expected_total - measured,
-                    'pessimistic_error_cycles': pessimistic_total - measured,
-                    'expected_ratio_to_measured': expected_total / measured,
-                    'pessimistic_ratio_to_measured': pessimistic_total / measured,
+                    'error_cycles': total - measured,
+                    'ratio_to_measured': total / measured,
                 }
             )
 
@@ -690,13 +637,15 @@ def process(
                 'num_cores': execution.num_cores,
                 'macs': int(getattr(node, 'MACs', 0) or 0),
                 'lower_bound_cycles': lower_bound,
-                'expected_cycles': expected_total,
-                'pessimistic_cycles': pessimistic_total,
+                'cycles': total,
                 'compute': compute,
                 'dma': {
                     'transfers': dma_details,
-                    'expected_cycles': dma_expected,
-                    'pessimistic_cycles': dma_pessimistic,
+                    'cycles': dma_cycles,
+                },
+                'l3': {
+                    'transfers': l3_details,
+                    'cycles': l3_cycles,
                 },
                 'control_cycles': control_cycles,
                 'tiling': tiling_diagnostics,
@@ -707,22 +656,3 @@ def process(
 
     return results
 
-
-
-def derive_calibration_scale(
-    result: Mapping[str, Any],
-    measured_cycles: int,
-    *,
-    target: Literal['expected', 'pessimistic'] = 'expected',
-) -> float:
-    """Derive a compute-only calibration scale from one measured layer."""
-
-    if measured_cycles <= 0:
-        raise ValueError('measured_cycles must be positive')
-    compute_key = 'expected_cycles' if target == 'expected' else 'pessimistic_cycles'
-    compute_cycles = float(result['compute'][compute_key])
-    non_compute = float(result['dma'][compute_key]) + float(result['control_cycles'])
-    required_compute = measured_cycles - non_compute
-    if compute_cycles <= 0 or required_compute <= 0:
-        raise ValueError('measurement cannot produce a positive compute scale')
-    return required_compute / compute_cycles

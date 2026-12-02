@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, List, Mapping
 
 from ..config import AutoSpecConfig
-from ..descriptors import BankAccessPattern, DMATransferSpec, L1RegionSpec, LinearKernelSpec, NodeExecutionSpec
+from ..descriptors import DMATransferSpec, L1RegionSpec, LinearKernelSpec, NodeExecutionSpec
 from ..utils import nonnegative_int
 
 
@@ -79,33 +79,9 @@ def make_linear_execution_spec(
         role: L1RegionSpec(role, int(offsets.get(role, 0)), size)
         for role, size in sizes.items() if size > 0
     }
-    patterns: List[BankAccessPattern] = [
-        BankAccessPattern(
-            name='linear_shared_input_reads', component='input_reads',
-            correlation=config.linear_input_correlation,
-            broadcast_eligible=True, region_name='input',
-            access_width_bytes=4, access_stride_bytes=4,
-        ),
-        BankAccessPattern(
-            name='linear_weight_reads', component='weight_reads',
-            correlation=config.linear_weight_correlation,
-            region_name='weights', access_width_bytes=4, access_stride_bytes=4,
-        ),
-        BankAccessPattern(
-            name='linear_output_writes', component='output_writes',
-            correlation=config.linear_output_correlation,
-            region_name='output', access_width_bytes=1, access_stride_bytes=1,
-        ),
-    ]
-    if sizes['bias']:
-        patterns.append(BankAccessPattern(
-            name='linear_bias_reads', component='bias_reads',
-            correlation=config.linear_bias_correlation,
-            region_name='bias', access_width_bytes=4, access_stride_bytes=4,
-        ))
     return NodeExecutionSpec(
         dma_transfers=tuple(transfers), compute_kernel=kernel,
-        l1_regions=regions, bank_access_patterns=tuple(patterns),
+        l1_regions=regions,
         total_tiles=1, team_barriers_outside_kernel=4,
         team_barriers_inside_kernel=1,
         control_events={'dma_allocations': 1, 'dma_frees': 1, 'kernel_calls': 1},

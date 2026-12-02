@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, List, Mapping
 
 from ..config import AutoSpecConfig
-from ..descriptors import BankAccessPattern, DMATransferSpec, L1RegionSpec, NodeExecutionSpec, PoolKernelSpec
+from ..descriptors import DMATransferSpec, L1RegionSpec, NodeExecutionSpec, PoolKernelSpec
 from ..utils import nonnegative_int
 
 
@@ -62,21 +62,9 @@ def make_pool_execution_spec(
         'input': L1RegionSpec('input', int(offsets.get('input', 0)), input_bytes),
         'output': L1RegionSpec('output', int(offsets.get('output', 0)), output_bytes),
     }
-    patterns = (
-        BankAccessPattern(
-            name='pool_input_and_inplace_reads', component='input_reads',
-            correlation=config.pooling_input_correlation,
-            region_name='input', access_width_bytes=4, access_stride_bytes=4,
-        ),
-        BankAccessPattern(
-            name='pool_inplace_and_output_writes', component='output_writes',
-            correlation=config.pooling_output_correlation,
-            region_name='output', access_width_bytes=4, access_stride_bytes=4,
-        ),
-    )
     return NodeExecutionSpec(
         dma_transfers=tuple(transfers), compute_kernel=kernel,
-        l1_regions=regions, bank_access_patterns=patterns,
+        l1_regions=regions,
         total_tiles=1, team_barriers_outside_kernel=4,
         team_barriers_inside_kernel=2,
         control_events={'dma_allocations': 1, 'dma_frees': 1, 'kernel_calls': 1},

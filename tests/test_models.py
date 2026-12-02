@@ -59,9 +59,14 @@ QONNX_TOLERANCE = 1
 
 
 def generate(model, platform, directory, target="PULP_gvsoc", c_parser=None, config=CONFIG):
-    """Notebook cells 9-11 with the checksums: writes <directory>/app, returns (graph, tensors)."""
+    """
+    Notebook cells 9-11 with the checksums: writes <directory>/app, returns (graph, tensors). c_parser: a function
+    of the target's C_Parser class returning the one to use (built on whichever target generates the model).
+    """
     hw_parser = import_module(f"dory.Hardware_targets.PULP.{target}.HW_Parser").onnx_manager
-    C_Parser = c_parser or import_module(f"dory.Hardware_targets.PULP.{target}.C_Parser").C_Parser
+    C_Parser = import_module(f"dory.Hardware_targets.PULP.{target}.C_Parser").C_Parser
+    if c_parser:
+        C_Parser = c_parser(C_Parser)
     directory.mkdir(parents=True, exist_ok=True)
     ref = str(directory / "ref")
     try:
@@ -70,6 +75,10 @@ def generate(model, platform, directory, target="PULP_gvsoc", c_parser=None, con
             deepcopy(graph), config_file=dict(config), **platform
         ).full_graph_parsing()
     except NotImplementedError as e:     # rejected on purpose, e.g. outputs that do not fill whole bytes
+        if target == "PULP_gvsoc" and "PULP.PULP_L2 only" in str(e):
+            # channel concat / split / shuffle (shufflenet): on the L2 target the experiments use for them, not skipped
+            # (skipped, shufflenet_case 3's misaligned LUT went unnoticed)
+            return generate(model, platform, directory, "PULP_L2", c_parser, config)
         pytest.skip(f"not supported: {e}")
     tensors = simulate(graph, write_input(graph, ref, model))   # an op the simulator lacks fails, not skips
     set_checksums(hw_graph, tensors)
@@ -493,9 +502,11 @@ def test_views_l3_refused(tmp_path):
 def test_prints_outside_measurements(tmp_path):
     """
     The app prints nothing between two measured layers (network.c keeps the results and prints them after the last
-    layer): with every layer checked and a perf line per layer, ToyShuffleNetV2 sums within 0.2% of the cycles of the
+    layer): with every layer checked and a perf line per layer, ToyShuffleNetV2 sums within 0.5% of the cycles of the
     same network measured with no print at all. With the prints between layers it was 0.9% more on GVSoC, 3.2% on the
-    board: a printf evicts the layers' code from the instruction cache, and the board's UART transfer overlaps.
+    board: a printf evicts the layers' code from the instruction cache, and the board's UART transfer overlaps. What
+    remains (0.35%, 2026-11-14) is the counter's pause / resume around the checksums, in Check_all builds only: the
+    experiments measure Perf_final builds, which have neither checksums nor pauses.
     """
     model = toy("ToyShuffleNetV2_8bit")
     graph = frontend(model, dict(CONFIG)).full_graph_parsing()
@@ -515,7 +526,71 @@ def test_prints_outside_measurements(tmp_path):
         else:
             assert "PERF_LOG" not in stdout
             cycles[perf] = int(re.findall(r"num cycles: (\d+)", stdout)[-1])     # print_perf("Final", ...)
-    assert abs(cycles["Yes"] - cycles["No"]) <= 0.002 * cycles["No"], cycles
+    assert abs(cycles["Yes"] - cycles["No"]) <= 0.005 * cycles["No"], cycles
+
+
+@pytest.mark.gvsoc
+def test_two_bit_activations(tmp_path):
+    """
+    2-bit activations compile and run bit-exact: pulp-nn-mixed's pulp_nn_im2col_u2_to_u8 built its leftover with
+    bitextu(x, 2, 2 * e) in a loop, and p.extractu's offset is an immediate GCC -O2 cannot fold (it does not unroll 4
+    iterations): the build failed. 12 channels x 3 columns = 36 elements per im2col row, 2 words of 16 and a leftover
+    of 4; a depthwise layer with 2-bit outputs and a conv reading them.
+    """
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts",
+                                    "characterize"))
+    from kernel_models import build
+    model = str(tmp_path / "two_bit.onnx")
+    build("two_bit", (3, 16, 16), [("conv", 12, 3, 1, 1, 8, 2, "default"), ("conv", 24, 3, 1, 1, 4, 4, "default"),
+                                   ("conv", 24, 3, 1, 0, 4, 2, "default"), ("conv", 32, 3, 2, 1, 4, 8, "default"),
+                                   ("pool", 2, 2), ("fc", 10, 8)], model)
+    graph, tensors = generate(model, BOARD, tmp_path, "PULP_L2")
+    kernels = os.listdir(tmp_path / "app" / "src")
+    assert any(k.startswith("pulp_nn_conv_u2_") for k in kernels), kernels      # a conv reading 2-bit activations
+    stdout = run_gvsoc(str(tmp_path / "app"), BOARD["num_cores"])
+    failures = check_output(stdout, graph, tensors)
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.gvsoc
+def test_measured_window(tmp_path):
+    """
+    A layer's measured cycles are its whole iteration of network.c, everything the layer costs, which is what the
+    latency model counts: on the L3 target the L3 -> L2 preload of its weights and the residual save / restore are
+    inside the window, the Check_all checksums are paused out (with them and a perf line per layer, the cycles sum
+    within 0.5% of the same app with no print at all, as in test_prints_outside_measurements). DummyConv_im2col: on the L3 target its weights are in L3.
+    """
+    model = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "DummyConv_im2col.onnx")
+    if not os.path.exists(model):
+        pytest.skip(f"no {model}")
+    graph = frontend(model, dict(CONFIG)).full_graph_parsing()
+    tensors = simulate(graph, write_input(graph, str(tmp_path / "ref"), model))
+    hw_parser = import_module("dory.Hardware_targets.PULP.PULP_gvsoc.HW_Parser").onnx_manager
+    C_Parser = import_module("dory.Hardware_targets.PULP.PULP_gvsoc.C_Parser").C_Parser
+    cycles = {}
+    for verbose, perf in (("Check_all+Perf_final", "Yes"), ("Perf_final", "No")):
+        hw = hw_parser(deepcopy(graph), config_file=dict(CONFIG), **BOARD).full_graph_parsing()
+        set_checksums(hw, tensors)
+        app = tmp_path / f"app_{perf}"
+        C_Parser(hw, dict(CONFIG), verbose_level=verbose, perf_layer=perf, precision_library="mixed-sw",
+                 app_directory=str(app), model_dir=str(tmp_path / "ref"), n_inputs=1, **BOARD).full_graph_parsing()
+        network_c = (app / "src" / "network.c").read_text()
+        layers = network_c.index("for (int i = 0; i <", network_c.index("int weight_l_cnt = 0;"))   # the layer loop
+        body = network_c[layers:network_c.index("// every layer's results")]
+        order = [body.index("pi_perf_start()"), body.index("cl_ram_read(L2_weights"),
+                 body.index("execute_layer_fork((void *) &largs)"), body.index("dir = !dir"),
+                 body.rindex("pi_perf_read(PI_PERF_CYCLES)")]
+        assert order == sorted(order), order
+        for at in [m.start() for m in re.finditer(r"checksum_sum\(", body)]:
+            assert body.rindex("pi_perf_stop()", 0, at) > body.rindex("pi_perf_start()", 0, at)
+        stdout = run_gvsoc(str(app), BOARD["num_cores"])
+        if perf == "Yes":
+            assert not check_output(stdout, graph, tensors)
+            cycles[perf] = sum(int(line.split(",")[3]) for line in stdout.splitlines() if line.startswith("PERF_LOG"))
+        else:
+            cycles[perf] = int(re.findall(r"num cycles: (\d+)", stdout)[-1])     # print_perf("Final", ...)
+    assert abs(cycles["Yes"] - cycles["No"]) <= 0.005 * cycles["No"], cycles
 
 
 @pytest.mark.gvsoc
@@ -531,7 +606,9 @@ def test_experiment_script(smallest_model, tmp_path):
                     "--platform", "1", "3", "--output", "out"], check=True, cwd=tmp_path)
     assert {"Op.", "MACs", "Memory", "BOPs", "implementation"} <= set(pd.read_csv(tmp_path / "out" / f"STEP1_{name}.csv"))
     for p in (1, 3):
-        assert list(pd.read_csv(tmp_path / "out" / f"STEP2_{name}_platform {p}_latency.csv")) == ["name", "latency"]
+        estimate = pd.read_csv(tmp_path / "out" / f"STEP2_{name}_platform {p}_latency.csv")
+        assert list(estimate) == ["name", "latency", "family", "hardware"]
+        assert (tmp_path / "out" / "apps" / f"{name}_p{p}" / "generation.json").exists()
         measured = pd.read_csv(tmp_path / "out" / f"STEP3_paltform {p}_{name}.csv")
         assert list(measured) == ["layer_name", "MACs", "num_cycles", "MAC_per_cycle", "num_cores", "L1_mem",
                                   "L2_mem", "L1_tiling", "L2_tiling"]
@@ -616,16 +693,17 @@ def test_stack_guard(smallest_model, tmp_path):
     then regenerate with one stack 4 bytes short of peak + the 64-byte guard band (its deepest write lands in the
     band: the app must stop naming that core), and with every stack at peak + band (bit-exact).
     """
-    C_Parser = import_module("dory.Hardware_targets.PULP.PULP_gvsoc.C_Parser").C_Parser
     platform, guard = PLATFORMS[0], 64
 
     def with_stacks(core0, others):
-        class Stacks(C_Parser):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.HW_description["HW specific parameters"].update(
-                    {"accelerator core0 stack": core0, "accelerator core1-7 stack": others})
-        return Stacks
+        def build(C_Parser):            # on the target generate picks (PULP_L2 for a shufflenet)
+            class Stacks(C_Parser):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.HW_description["HW specific parameters"].update(
+                        {"accelerator core0 stack": core0, "accelerator core1-7 stack": others})
+            return Stacks
+        return build
 
     generate(smallest_model, platform, tmp_path / "default")
     stdout = run_gvsoc(str(tmp_path / "default" / "app"), platform["num_cores"])

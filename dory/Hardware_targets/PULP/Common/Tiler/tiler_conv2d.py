@@ -3,6 +3,7 @@ from typing import Any
 import numpy as np
 from ortools.constraint_solver import pywrapcp
 from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import PULPTilerCommon
+from dory.Parsers.HW_node import lut_bytes
 
 
 @dataclass(frozen=True)
@@ -1187,23 +1188,8 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
 
         if self.HW_node.implementation != "lut":
             return 0
-
-        input_bits = self.HW_node.input_activation_bits
-        weight_bits = self.HW_node.weight_bits
-
-        # Replace this with the actual signedness attribute in your model.
-        input_is_signed = self.HW_node.input_activation_type == "int"
-
-        if input_is_signed:
-            input_entries = (1 << (input_bits - 1)) + 1
-        else:
-            input_entries = 1 << input_bits
-
-        # Weights are signed: magnitudes range from 0 to 2^(bits-1).
-        weight_entries = (1 << (weight_bits - 1)) + 1
-        entries = input_entries * weight_entries
-
-        return entries * 2
+        return lut_bytes(self.HW_node.input_activation_bits, self.HW_node.weight_bits,
+                         self.HW_node.input_activation_type == "int")
     
     
     def _precision_parallelism(self) -> int:

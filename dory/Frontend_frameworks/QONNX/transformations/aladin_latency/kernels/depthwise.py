@@ -1,174 +1,80 @@
 from __future__ import annotations
 
-from math import ceil, log2
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from math import ceil
+from typing import Any, Dict, List, Mapping
 
-from ..banks import apply_bank_penalties
-from ..config import ExecutionConfig, KernelCostModel, L1BankModel, PessimismConfig
-from ..descriptors import BankAccessPattern, DepthwiseCoreWork, KernelComputeSpec, L1RegionSpec
+from ..config import ExecutionConfig, KernelCostModel
+from ..descriptors import DepthwiseCoreWork, KernelComputeSpec
 from ..hardware import get_peak_mac_per_cycle_per_core
 from ..utils import floor_log2
+from .lut import is_lut, lut_product_cycles
+
+
+def channels_per_group(kernel: KernelComputeSpec) -> int:
+    """
+    pulp_nn_depthwise_* processes together the channels that share a byte of its most packed tensor:
+    G = 8 / min(b_x, b_w, b_y) (u8_u8_i8: 1, u4_u4_i4: 2, u8_u8_i2: 4)
+    """
+    return 8 // min(kernel.input_bits, kernel.weight_bits, kernel.output_bits)
 
 
 def partition_pulp_nn_depthwise_channels(
     kernel: KernelComputeSpec,
     num_cores: int,
 ) -> List[DepthwiseCoreWork]:
-    """Mirror the depthwise kernel's channel-pair partitioning."""
-    pair_count = ceil(kernel.output_channels / 2)
-    if pair_count <= 0:
+    """Mirror the depthwise kernel's partition: groups of G channels in chunks over the cores."""
+    group = channels_per_group(kernel)
+    group_count = ceil(kernel.output_channels / group)
+    if group_count <= 0:
         return []
     log2_cores = floor_log2(num_cores)
-    chunk = (pair_count >> log2_cores) + int(
-        (pair_count & (num_cores - 1)) != 0
+    chunk = (group_count >> log2_cores) + int(
+        (group_count & (num_cores - 1)) != 0
     )
     result: List[DepthwiseCoreWork] = []
     kernel_size = kernel.kernel_height * kernel.kernel_width
-    outputs_per_pair = kernel.output_height * kernel.output_width * 2
-    macs_per_pair = outputs_per_pair * kernel_size
+    outputs_per_group = kernel.output_height * kernel.output_width * group
     for core_id in range(num_cores):
-        start_pair = min(chunk * core_id, pair_count)
-        stop_pair = min(start_pair + chunk, pair_count)
-        pairs = max(0, stop_pair - start_pair)
-        output_values = pairs * outputs_per_pair
+        start = min(chunk * core_id, group_count)
+        stop = min(start + chunk, group_count)
+        groups = max(0, stop - start)
         result.append(
             DepthwiseCoreWork(
                 core_id=core_id,
-                start_pair=start_pair,
-                stop_pair=stop_pair,
-                channel_pairs=pairs,
-                output_values=output_values,
-                macs=pairs * macs_per_pair,
+                start_pair=start,
+                stop_pair=stop,
+                channel_pairs=groups,           # channel groups of G (pairs for 4-bit kernels)
+                output_values=groups * outputs_per_group,
+                macs=groups * outputs_per_group * kernel_size,
             )
         )
     return result
 
 
-def _depthwise_horizontal_zero_elements(kernel: KernelComputeSpec) -> int:
-    """Approximate scalar horizontal-padding writes for one input channel."""
-    invalid = 0
-    for out_x in range(kernel.output_width):
-        input_x0 = out_x * kernel.stride_width - kernel.padding_left
-        for ker_x in range(kernel.kernel_width):
-            x = input_x0 + ker_x
-            if x < 0 or x >= kernel.input_width:
-                invalid += kernel.input_height
-    return invalid
-
-
-def depthwise_components_for_core(
-    kernel: KernelComputeSpec,
-    work: DepthwiseCoreWork,
-    cost: KernelCostModel,
-) -> Tuple[Dict[str, int], Dict[str, float]]:
-    pairs = work.channel_pairs
-    kernel_size = kernel.kernel_height * kernel.kernel_width
-    vector_columns = kernel_size // 4
-    scalar_columns = kernel_size % 4
-    padded_kernel_x_vectors = ceil(kernel.kernel_width / 4)
+def depthwise_work_for_core(kernel: KernelComputeSpec, work: DepthwiseCoreWork) -> Dict[str, int]:
+    """
+    The work of one core in pulp_nn_depthwise_* (Supplementary B.2), for its groups of G channels: the products (k_h
+    k_w per output value: MACs, or lookups in a LUT kernel), the elements of the im2col strips (one strip of
+    (H_in + p_top + p_bottom) x k_w per channel and output column: the kernel writes the padding rows as zeros), the
+    output columns of each group (an iteration of the loop that builds the group's strips) and the output values
+    """
+    channels = work.channel_pairs * channels_per_group(kernel)
+    outputs = channels * kernel.output_height * kernel.output_width
     padded_rows = kernel.input_height + kernel.padding_top + kernel.padding_bottom
-    output_positions_per_pair = kernel.output_height * kernel.output_width
-
-    dotp4 = pairs * output_positions_per_pair * 2 * vector_columns
-    scalar_macs = pairs * output_positions_per_pair * 2 * scalar_columns
-    packed_weight_loads = pairs * kernel_size
-    unpacked_weight_stores = pairs * kernel_size * 2
-    weight_buffer_vector_reads = dotp4
-    weight_buffer_scalar_reads = scalar_macs
-
-    # For each output x, the supplied kernel builds two private im2col strips,
-    # one for each channel in the channel pair.
-    im2col_input_vector_loads = (
-        pairs
-        * kernel.output_width
-        * kernel.input_height
-        * padded_kernel_x_vectors
-        * 2
-    )
-    im2col_vector_writes = (
-        pairs
-        * kernel.output_width
-        * padded_rows
-        * padded_kernel_x_vectors
-        * 2
-    )
-    im2col_horizontal_zero_writes = (
-        pairs * 2 * _depthwise_horizontal_zero_elements(kernel)
-    )
-    im2col_vector_reads = dotp4
-    im2col_scalar_reads = scalar_macs
-
-    output_values = min(
-        work.output_values,
-        pairs * output_positions_per_pair * 2,
-    )
-    bias_loads = output_values * int(kernel.has_bias)
-    quantized_outputs = output_values
-    output_stores = output_values
-
-    counts: Dict[str, int] = {
-        'channel_pairs': pairs,
-        'dotp4': dotp4,
-        'scalar_macs': scalar_macs,
-        'packed_weight_loads': packed_weight_loads,
-        'unpacked_weight_stores': unpacked_weight_stores,
-        'weight_buffer_vector_reads': weight_buffer_vector_reads,
-        'weight_buffer_scalar_reads': weight_buffer_scalar_reads,
-        'im2col_input_vector_loads': im2col_input_vector_loads,
-        'im2col_vector_writes': im2col_vector_writes,
-        'im2col_horizontal_zero_writes': im2col_horizontal_zero_writes,
-        'im2col_vector_reads': im2col_vector_reads,
-        'im2col_scalar_reads': im2col_scalar_reads,
-        'bias_loads': bias_loads,
-        'quantized_outputs': quantized_outputs,
-        'output_stores': output_stores,
+    return {
+        'products': outputs * kernel.kernel_height * kernel.kernel_width,
+        'strip_elements': channels * kernel.output_width * padded_rows * kernel.kernel_width,
+        'columns': work.channel_pairs * kernel.output_width,
+        'outputs': outputs,
     }
 
-    arithmetic = dotp4 * cost.dotp4_cycles + scalar_macs * cost.scalar_mac_cycles
-    unpack_compute = packed_weight_loads * 2.0
-    quantization = quantized_outputs * cost.quant_relu_cycles_per_output
-    input_reads = im2col_input_vector_loads * cost.input_vector_load_cycles
-    im2col_writes = (
-        im2col_vector_writes * cost.im2col_write_cycles_per_byte
-        + im2col_horizontal_zero_writes * cost.im2col_zero_write_cycles_per_byte
-    )
-    im2col_reads = (
-        im2col_vector_reads * cost.input_vector_load_cycles
-        + im2col_scalar_reads * cost.input_scalar_load_cycles
-    )
-    weight_reads = packed_weight_loads * cost.weight_unpack_load_cycles
-    weight_unpack_writes = unpacked_weight_stores * cost.output_store_cycles
-    weight_buffer_reads = (
-        weight_buffer_vector_reads * cost.input_vector_load_cycles
-        + weight_buffer_scalar_reads * cost.input_scalar_load_cycles
-    )
-    bias_reads = bias_loads * cost.bias_load_cycles
-    output_writes = output_stores * cost.output_store_cycles
 
-    control = (
-        pairs * 12.0
-        + pairs * kernel.output_width * 8.0
-        + output_values * cost.output_pixel_loop_overhead_cycles
-        + dotp4 * 0.5 * cost.vector_loop_overhead_cycles
-        + scalar_macs * 0.5 * cost.tail_loop_overhead_cycles
-    )
-
-    components: Dict[str, float] = {
-        'arithmetic': arithmetic,
-        'unpack_compute': unpack_compute,
-        'quantization': quantization,
-        'control': control,
-        'input_reads': input_reads,
-        'im2col_writes': im2col_writes,
-        'im2col_reads': im2col_reads,
-        'weight_reads': weight_reads,
-        'weight_unpack_writes': weight_unpack_writes,
-        'weight_buffer_reads': weight_buffer_reads,
-        'bias_reads': bias_reads,
-        'output_writes': output_writes,
-    }
-    components['base_total'] = sum(components.values())
-    return counts, components
+def depthwise_cycles(kernel: KernelComputeSpec, work: Mapping[str, int], cost: KernelCostModel) -> float:
+    """one core's cycles: its work times the cost per unit, plus the cost of the call"""
+    product = lut_product_cycles(kernel, cost) if is_lut(kernel) else cost.mac('depthwise', kernel.weight_bits)
+    return (work['products'] * product + work['strip_elements'] * cost.depthwise_strip_element
+            + work['columns'] * cost.depthwise_column + work['outputs'] * cost.depthwise_output
+            + cost.depthwise_call)
 
 
 def estimate_depthwise_compute(
@@ -176,94 +82,35 @@ def estimate_depthwise_compute(
     hw_spec: Mapping[str, Any],
     execution: ExecutionConfig,
     cost: KernelCostModel,
-    bank_model: L1BankModel,
-    patterns: Sequence[BankAccessPattern],
-    regions: Mapping[str, L1RegionSpec],
-    pessimism: PessimismConfig,
     peak_key: str,
-    calibration_scale: float = 1.0,
 ) -> Dict[str, Any]:
     work = partition_pulp_nn_depthwise_channels(kernel, execution.num_cores)
     active_cores = sum(item.active for item in work)
     peak_per_core = get_peak_mac_per_cycle_per_core(hw_spec, peak_key, kernel)
     core_results: List[Dict[str, Any]] = []
     for item in work:
-        if not item.active:
-            core_results.append({
-                'core_id': item.core_id,
-                'active': False,
-                'channel_pairs': 0,
-                'macs': 0,
-                'mac_lower_bound_cycles': 0,
-                'operation_counts': {},
-                'base_components': {},
-                'bank_model': {},
-                'expected_cycles': 0,
-                'pessimistic_cycles': 0,
-            })
-            continue
-        counts, components = depthwise_components_for_core(kernel, item, cost)
-        bank_result = apply_bank_penalties(
-            components,
-            patterns,
-            regions,
-            bank_model,
-            execution,
-            active_cores,
-            pessimism,
-        )
-        # The supplied depthwise kernel rebuilds channel-pair im2col strips for
-        # every output x. Strided layers pay additional pointer, boundary, and
-        # staging overhead that is not represented by the pure operation counts.
-        expected_stride_factor = (
-            1.0
-            + 0.05 * max(0, kernel.stride_height - 1)
-            + 0.05 * max(0, kernel.stride_width - 1)
-        )
-        pessimistic_stride_factor = (
-            1.0
-            + 0.10 * max(0, kernel.stride_height - 1)
-            + 0.10 * max(0, kernel.stride_width - 1)
-        )
-        expected_cycles = ceil(
-            bank_result['cycles_expected_before_safety']
-            * expected_stride_factor
-            * calibration_scale
-        )
-        pessimistic_cycles = ceil(
-            bank_result['cycles_pessimistic_before_safety']
-            * pessimism.depthwise_kernel_safety_factor
-            * pessimistic_stride_factor
-            * calibration_scale
-        )
+        units = depthwise_work_for_core(kernel, item) if item.active else {}
         core_results.append({
             'core_id': item.core_id,
-            'active': True,
+            'active': item.active,
             'channel_pair_range': (item.start_pair, item.stop_pair),
             'channel_pairs': item.channel_pairs,
             'output_values': item.output_values,
             'macs': item.macs,
-            'mac_lower_bound_cycles': ceil(item.macs / peak_per_core),
-            'operation_counts': counts,
-            'base_components': components,
-            'bank_model': bank_result,
-            'expected_cycles': expected_cycles,
-            'pessimistic_cycles': pessimistic_cycles,
+            'work': units,
+            'mac_lower_bound_cycles': ceil(item.macs / peak_per_core) if item.active else 0,
+            'cycles': ceil(depthwise_cycles(kernel, units, cost)) if item.active else 0,
         })
-    critical_expected = max(core_results, key=lambda item: item['expected_cycles'])
-    critical_pessimistic = max(core_results, key=lambda item: item['pessimistic_cycles'])
+    critical = max(core_results, key=lambda item: item['cycles'])
     return {
-        'model': 'depthwise_source_operations_plus_probabilistic_banks',
+        'model': 'depthwise_work_times_unit_costs',
         'kernel_name': kernel.name,
         'kernel_kind': kernel.kernel_kind,
         'requested_cores': execution.num_cores,
         'active_cores': active_cores,
         'peak_mac_per_cycle_per_core': peak_per_core,
         'mac_lower_bound_cycles': max(item['mac_lower_bound_cycles'] for item in core_results),
-        'expected_cycles': critical_expected['expected_cycles'],
-        'pessimistic_cycles': critical_pessimistic['pessimistic_cycles'],
-        'critical_core_expected': critical_expected['core_id'],
-        'critical_core_pessimistic': critical_pessimistic['core_id'],
+        'cycles': critical['cycles'],
+        'critical_core': critical['core_id'],
         'core_results': core_results,
-        'calibration_scale': calibration_scale,
     }

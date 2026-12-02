@@ -143,7 +143,7 @@ void ${func_name}(void *args)
 % if flag_LUT:
   // LUT buffer pointer
   volatile ${type} *lut;
-  lut = l1_buffer + ${buffer_l1_all};
+  lut = l1_buffer + ${l1_lut_offset};
 % endif
 % if flag_DW == 1:
   // depth-wise buffer pointer
@@ -244,7 +244,7 @@ void ${func_name}(void *args)
     const int max_w_mag = (1 << (${W_data_size_byte} - 1));
     const int num_w = max_w_mag + 1;
 
-    int16_t *lut_buffer = (int32_t *)((uint8_t *)l1_buffer + ${buffer_l1_all});
+    int16_t *lut_buffer = (int16_t *)((uint8_t *)l1_buffer + ${l1_lut_offset});
 
     for (int x_mag = 0; x_mag < num_in; x_mag++)
     {

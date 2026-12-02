@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 from math import ceil, log2
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Tuple
 
-from ..banks import apply_bank_penalties
-from ..config import ExecutionConfig, KernelCostModel, L1BankModel, PessimismConfig
-from ..descriptors import BankAccessPattern, L1RegionSpec, LinearKernelSpec
+from ..config import ExecutionConfig, KernelCostModel
+from ..descriptors import LinearKernelSpec
 
 
 def _linear_partition_ranges(output_neurons: int, num_cores: int) -> List[Tuple[int, int]]:
@@ -23,62 +22,15 @@ def _linear_partition_ranges(output_neurons: int, num_cores: int) -> List[Tuple[
     return ranges
 
 
-def _linear_components_for_core(
-    kernel: LinearKernelSpec,
-    neurons: int,
-    cost: KernelCostModel,
-) -> Tuple[Dict[str, int], Dict[str, float]]:
-    pairs = neurons // 2
-    odd = neurons % 2
-    vector_iterations = kernel.input_features // 4
-    scalar_tail = kernel.input_features % 4
+def linear_work_for_core(kernel: LinearKernelSpec, neurons: int) -> Dict[str, int]:
+    """The work of one core in pulp_nn_linear_* (Supplementary B.2): the MACs and the output values of its neurons"""
+    return {'products': neurons * kernel.input_features, 'outputs': neurons}
 
-    input_vector_loads = pairs * vector_iterations + odd * vector_iterations
-    weight_vector_loads = pairs * vector_iterations * 2 + odd * vector_iterations
-    dotp4 = pairs * vector_iterations * 2 + odd * vector_iterations
-    input_scalar_loads = pairs * scalar_tail + odd * scalar_tail
-    weight_scalar_loads = pairs * scalar_tail * 2 + odd * scalar_tail
-    scalar_macs = pairs * scalar_tail * 2 + odd * scalar_tail
-    outputs = neurons
-    bias_loads = outputs if kernel.has_bias else 0
 
-    counts = {
-        'neurons': neurons,
-        'pairs': pairs,
-        'odd_neurons': odd,
-        'vector_iterations': vector_iterations,
-        'scalar_tail': scalar_tail,
-        'input_vector_loads': input_vector_loads,
-        'weight_vector_loads': weight_vector_loads,
-        'dotp4': dotp4,
-        'input_scalar_loads': input_scalar_loads,
-        'weight_scalar_loads': weight_scalar_loads,
-        'scalar_macs': scalar_macs,
-        'bias_loads': bias_loads,
-        'outputs': outputs,
-    }
-    components: Dict[str, float] = {
-        'arithmetic': dotp4 * cost.dotp4_cycles + scalar_macs * cost.scalar_mac_cycles,
-        'input_reads': (
-            input_vector_loads * cost.linear_input_vector_load_cycles
-            + input_scalar_loads * cost.linear_input_scalar_load_cycles
-        ),
-        'weight_reads': (
-            weight_vector_loads * cost.linear_weight_vector_load_cycles
-            + weight_scalar_loads * cost.linear_weight_scalar_load_cycles
-        ),
-        'bias_reads': bias_loads * cost.bias_load_cycles,
-        'quantization': outputs * cost.quant_relu_cycles_per_output,
-        'output_writes': outputs * cost.output_store_cycles,
-        'control': (
-            pairs * cost.linear_neuron_pair_setup_cycles
-            + odd * cost.linear_single_neuron_setup_cycles
-            + (pairs + odd) * vector_iterations * cost.linear_pair_loop_overhead_cycles
-            + (pairs + odd) * scalar_tail * cost.linear_tail_loop_overhead_cycles
-        ),
-    }
-    components['base_total'] = sum(components.values())
-    return counts, components
+def linear_cycles(kernel: LinearKernelSpec, work: Mapping[str, int], cost: KernelCostModel) -> float:
+    """one core's cycles: its work times the cost per unit, plus the cost of the call"""
+    return (work['products'] * cost.mac('linear', kernel.weight_bits) + work['outputs'] * cost.linear_output
+            + cost.linear_call)
 
 
 def estimate_linear_compute(
@@ -86,12 +38,7 @@ def estimate_linear_compute(
     hw_spec: Mapping[str, Any],
     execution: ExecutionConfig,
     cost: KernelCostModel,
-    bank_model: L1BankModel,
-    patterns: Sequence[BankAccessPattern],
-    regions: Mapping[str, L1RegionSpec],
-    pessimism: PessimismConfig,
     peak_key: str,
-    calibration_scale: float = 1.0,
 ) -> Dict[str, Any]:
     ranges = _linear_partition_ranges(kernel.output_neurons, execution.num_cores)
     active_cores = sum(stop > start for start, stop in ranges)
@@ -106,46 +53,30 @@ def estimate_linear_compute(
             core_results.append({
                 'core_id': core_id, 'active': False, 'neuron_range': (start, stop),
                 'macs': 0, 'mac_lower_bound_cycles': 0,
-                'expected_cycles': 0, 'pessimistic_cycles': 0,
+                'cycles': 0,
             })
             continue
-        counts, components = _linear_components_for_core(kernel, neurons, cost)
-        bank = apply_bank_penalties(
-            components, patterns, regions, bank_model, execution,
-            max(1, active_cores), pessimism,
-        )
-        macs = neurons * kernel.input_features
+        work = linear_work_for_core(kernel, neurons)
         core_results.append({
             'core_id': core_id,
             'active': True,
             'neuron_range': (start, stop),
             'neurons': neurons,
-            'macs': macs,
-            'mac_lower_bound_cycles': ceil(macs / max(1e-9, peak_per_core)),
-            'operation_counts': counts,
-            'base_components': components,
-            'bank_model': bank,
-            'expected_cycles': ceil(bank['cycles_expected_before_safety'] * calibration_scale),
-            'pessimistic_cycles': ceil(
-                bank['cycles_pessimistic_before_safety']
-                * pessimism.linear_kernel_safety_factor
-                * calibration_scale
-            ),
+            'macs': work['products'],
+            'work': work,
+            'mac_lower_bound_cycles': ceil(work['products'] / max(1e-9, peak_per_core)),
+            'cycles': ceil(linear_cycles(kernel, work, cost)),
         })
 
-    critical_expected = max(core_results, key=lambda item: item['expected_cycles'])
-    critical_pessimistic = max(core_results, key=lambda item: item['pessimistic_cycles'])
+    critical = max(core_results, key=lambda item: item['cycles'])
     return {
-        'model': 'linear_source_operations_plus_probabilistic_banks',
+        'model': 'linear_work_times_unit_costs',
         'kernel_name': kernel.name,
         'requested_cores': execution.num_cores,
         'active_cores': active_cores,
         'peak_mac_per_cycle_per_core': peak_per_core,
         'mac_lower_bound_cycles': max(item['mac_lower_bound_cycles'] for item in core_results),
-        'expected_cycles': critical_expected['expected_cycles'],
-        'pessimistic_cycles': critical_pessimistic['pessimistic_cycles'],
-        'critical_core_expected': critical_expected['core_id'],
-        'critical_core_pessimistic': critical_pessimistic['core_id'],
+        'cycles': critical['cycles'],
+        'critical_core': critical['core_id'],
         'core_results': core_results,
-        'calibration_scale': calibration_scale,
     }

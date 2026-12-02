@@ -9,7 +9,6 @@ from .descriptors import (
     AddKernelSpec,
     ComputeKernelSpec,
     KernelComputeSpec,
-    L1RegionSpec,
     LinearKernelSpec,
     NodeExecutionSpec,
     PoolKernelSpec,
@@ -993,22 +992,6 @@ def build_tile_plan(
         parent_level_name=parent_name,
     )
 
-
-def tile_regions(
-    base_regions: Mapping[str, L1RegionSpec],
-    group: TileGroup,
-) -> Dict[str, L1RegionSpec]:
-    """Resize source-derived L1 regions to one tile while preserving offsets."""
-
-    regions: Dict[str, L1RegionSpec] = {}
-    for name, region in base_regions.items():
-        size = group.role_bytes.get(name, region.size_bytes)
-        if name == "im2col" and isinstance(group.kernel, KernelComputeSpec):
-            size = group.kernel.im2col_bytes_per_core
-        if name == "wt_buffer" and isinstance(group.kernel, KernelComputeSpec):
-            size = 2 * group.kernel.kernel_height * group.kernel.kernel_width
-        regions[name] = replace(region, size_bytes=max(0, int(size)))
-    return regions
 
 
 

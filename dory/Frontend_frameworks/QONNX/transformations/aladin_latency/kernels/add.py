@@ -1,63 +1,26 @@
 from __future__ import annotations
 
 from math import ceil
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List
 
-from ..banks import apply_bank_penalties
-from ..config import ExecutionConfig, KernelCostModel, L1BankModel, PessimismConfig
-from ..descriptors import AddKernelSpec, BankAccessPattern, L1RegionSpec
-from .pooling import _apply_pessimistic_memory_pressure, _pool_partition_counts
+from ..config import ExecutionConfig, KernelCostModel
+from ..descriptors import AddKernelSpec
+from .pooling import _pool_partition_counts
 
 
-def _add_components_for_values(
-    kernel: AddKernelSpec,
-    values: int,
-    cost: KernelCostModel,
-) -> Tuple[Dict[str, int], Dict[str, float]]:
-    # The supplied implementation processes exactly four values per loop and
-    # does not contain a scalar cleanup loop.
-    groups4 = values >> 2
-    processed_values = groups4 << 2
-    ignored_tail = values - processed_values
-
-    input_requant = (
-        2.0 * processed_values * cost.add_input_requant_cycles_per_operand
-    )
-    input_clips = 2.0 * processed_values * cost.add_clip_cycles_per_value
-    sums = processed_values * cost.add_sum_cycles_per_value
-    output_requant = (
-        processed_values * cost.add_output_requant_cycles_per_value
-        if kernel.out_requant else 0.0
-    )
-    output_clips = processed_values * cost.add_clip_cycles_per_value
-
-    counts = {
-        'values': values,
-        'groups4': groups4,
-        'processed_values': processed_values,
-        'ignored_tail': ignored_tail,
-        'out_requant': int(kernel.out_requant),
-    }
-    components: Dict[str, float] = {
-        'input_reads': processed_values * cost.add_input_load_cycles_per_value,
-        'second_input_reads': processed_values * cost.add_input_load_cycles_per_value,
-        'arithmetic': input_requant + input_clips + sums + output_requant + output_clips,
-        'output_writes': processed_values * cost.add_output_store_cycles_per_value,
-        'control': groups4 * cost.add_group4_overhead_cycles,
-    }
-    components['base_total'] = sum(components.values())
-    return counts, components
+def add_cycles(kernel: AddKernelSpec, values: int, cost: KernelCostModel) -> float:
+    """
+    one core's cycles in pulp_nn_add_* (Supplementary B.2): its output values times their cost (higher when an
+    operand is sub-byte: its values are extracted from, or packed into, their bytes), plus the cost of the call
+    """
+    subbyte = any(bits < 8 for bits in (kernel.input1_bits, kernel.input2_bits, kernel.output_bits))
+    return values * (cost.add_value_subbyte if subbyte else cost.add_value_8bit) + cost.add_call
 
 
 def estimate_add_compute(
     kernel: AddKernelSpec,
     execution: ExecutionConfig,
     cost: KernelCostModel,
-    bank_model: L1BankModel,
-    patterns: Sequence[BankAccessPattern],
-    regions: Mapping[str, L1RegionSpec],
-    pessimism: PessimismConfig,
-    calibration_scale: float = 1.0,
 ) -> Dict[str, Any]:
     # The add kernel uses the same height partition and NUM_CORES-mask quirk
     # as the supplied max-pooling implementation.
@@ -74,47 +37,25 @@ def estimate_add_compute(
                 'rows': 0,
                 'values': 0,
                 'operation_lower_bound_cycles': 0,
-                'expected_cycles': 0,
-                'pessimistic_cycles': 0,
+                'cycles': 0,
             })
             continue
 
-        counts, components = _add_components_for_values(kernel, values, cost)
-        bank = apply_bank_penalties(
-            components, patterns, regions, bank_model, execution,
-            max(1, active_cores), pessimism,
-        )
         core_results.append({
             'core_id': core_id,
             'active': True,
             'rows': rows,
             'values': values,
-            'operation_counts': counts,
-            'base_components': components,
-            'bank_model': bank,
-            'operation_lower_bound_cycles': ceil(counts['processed_values'] / 4),
-            'expected_cycles': ceil(
-                bank['cycles_expected_before_safety'] * calibration_scale
-            ),
-            'pessimistic_cycles': ceil(
-                _apply_pessimistic_memory_pressure(
-                    bank,
-                    ('input_reads', 'second_input_reads', 'output_writes'),
-                    pessimism.add_memory_pressure_factor,
-                )
-                * pessimism.add_kernel_safety_factor
-                * calibration_scale
-            ),
+            # the kernel processes four values per iteration and has no scalar loop for the rest
+            'ignored_tail': values % 4,
+            'operation_lower_bound_cycles': values // 4,
+            'cycles': ceil(add_cycles(kernel, values, cost)),
         })
 
-    critical_expected = max(core_results, key=lambda item: item['expected_cycles'])
-    critical_pessimistic = max(core_results, key=lambda item: item['pessimistic_cycles'])
-    ignored_tail = sum(
-        item.get('operation_counts', {}).get('ignored_tail', 0)
-        for item in core_results
-    )
+    critical = max(core_results, key=lambda item: item['cycles'])
+    ignored_tail = sum(item.get('ignored_tail', 0) for item in core_results)
     return {
-        'model': 'quantized_add_source_operations_plus_probabilistic_banks',
+        'model': 'add_work_times_unit_costs',
         'kernel_name': kernel.name,
         'requested_cores': execution.num_cores,
         'active_cores': active_cores,
@@ -123,10 +64,7 @@ def estimate_add_compute(
         'mac_lower_bound_cycles': max(
             item['operation_lower_bound_cycles'] for item in core_results
         ),
-        'expected_cycles': critical_expected['expected_cycles'],
-        'pessimistic_cycles': critical_pessimistic['pessimistic_cycles'],
-        'critical_core_expected': critical_expected['core_id'],
-        'critical_core_pessimistic': critical_pessimistic['core_id'],
+        'cycles': critical['cycles'],
+        'critical_core': critical['core_id'],
         'core_results': core_results,
-        'calibration_scale': calibration_scale,
     }

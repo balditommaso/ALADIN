@@ -5,7 +5,7 @@ from enum import Enum
 from math import ceil
 from typing import Literal, Mapping, Tuple, Union
 
-DMADirection = Literal['L2_TO_L1', 'L1_TO_L2']
+DMADirection = Literal['L2_TO_L1', 'L1_TO_L2', 'L3_TO_L2', 'L2_TO_L3']
 PartitionMode = Literal['implementation_exact', 'ideal_balanced']
 PartitionStrategy = Literal[
     'pulp_nn_spatial',
@@ -13,19 +13,6 @@ PartitionStrategy = Literal[
     'balanced_output_pixels',
     'single_core',
 ]
-MemoryComponent = Literal[
-    "input_reads",
-    "second_input_reads",
-    "im2col_writes",
-    "im2col_reads",
-    "weight_reads",
-    "weight_unpack_writes",
-    "weight_buffer_reads",
-    "bias_reads",
-    "lut_reads",
-    "output_writes",
-]
-RequesterScope = Literal['active_cores', 'all_cores', 'single', 'fixed']
 
 
 class DMAKind(str, Enum):
@@ -96,33 +83,6 @@ class L1RegionSpec:
             raise ValueError('per_core_stride_bytes cannot be negative')
 
 
-@dataclass(frozen=True)
-class BankAccessPattern:
-    """Map a memory-cycle component to an L1 bank-access pattern."""
-    name: str
-    component: MemoryComponent
-    requester_scope: RequesterScope = 'active_cores'
-    fixed_requesters: Union[int, None] = None
-    correlation: float = 0.0
-    broadcast_eligible: bool = False
-    region_name: Union[str, None] = None
-    effective_banks_override: Union[int, None] = None
-    access_width_bytes: int = 4
-    access_stride_bytes: int = 4
-    concurrent_dma_requesters: int = 0
-
-    def __post_init__(self) -> None:
-        if not 0 <= self.correlation <= 1:
-            raise ValueError('correlation must be in [0, 1]')
-        if self.fixed_requesters is not None and self.fixed_requesters < 0:
-            raise ValueError('fixed_requesters cannot be negative')
-        if self.effective_banks_override is not None and self.effective_banks_override <= 0:
-            raise ValueError('effective_banks_override must be positive')
-        if self.access_width_bytes <= 0 or self.access_stride_bytes <= 0:
-            raise ValueError('bank access width and stride must be positive')
-        if self.concurrent_dma_requesters < 0:
-            raise ValueError('concurrent_dma_requesters cannot be negative')
-
 
 @dataclass(frozen=True)
 class KernelComputeSpec:
@@ -153,6 +113,8 @@ class KernelComputeSpec:
     partition_strategy: PartitionStrategy = 'pulp_nn_spatial'
     output_pixels_per_matmul: int = 2
     peak_mac_per_cycle_per_core: Union[float, None] = None
+    weight_zero_fraction: float = 0.0                       # zero weights: a LUT lookup skips them
+    input_zero_fraction: float = 0.0                        # zero inputs on the reference sample: likewise
 
     def __post_init__(self) -> None:
         dimensions = (
@@ -300,7 +262,6 @@ class NodeExecutionSpec:
     dma_transfers: Tuple[DMATransferSpec, ...]
     compute_kernel: Union[ComputeKernelSpec, None] = None
     l1_regions: Mapping[str, L1RegionSpec] = field(default_factory=dict)
-    bank_access_patterns: Tuple[BankAccessPattern, ...] = ()
     total_tiles: int = 1
     team_barriers_outside_kernel: int = 0
     team_barriers_inside_kernel: int = 0

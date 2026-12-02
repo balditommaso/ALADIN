@@ -6,7 +6,7 @@ import numpy as np
 import sys
 import os
 
-from dory.Parsers.HW_node import HW_node
+from dory.Parsers.HW_node import HW_node, lut_bytes
 from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import l1_stacks_bytes
 
 
@@ -28,17 +28,8 @@ def _lut_memory_bytes(node: HW_node, safety_margin: int = 8) -> int:
     if node.implementation != "lut":
         return 0
 
-    input_bits = int(node.input_activation_bits)
-    weight_bits = int(node.weight_bits)
-    if input_bits <= 0 or weight_bits <= 0:
-        raise ValueError("LUT precisions must be positive")
-
-    input_is_signed = node.input_activation_type == "int"
-    input_entries = (1 << (input_bits - 1)) + 1 if input_is_signed else 1 << input_bits
-
-    # LUT kernels index signed weights by magnitude: 0 .. 2^(bits-1).
-    weight_entries = (1 << (weight_bits - 1)) + 1
-    return input_entries * weight_entries * 2 + int(safety_margin)
+    return lut_bytes(int(node.input_activation_bits), int(node.weight_bits),
+                     node.input_activation_type == "int") + int(safety_margin)
 
 
 def _standard_conv_im2col_bytes(
@@ -427,7 +418,10 @@ def l2_layer_template(
             tk['im2col_dim'] = 0
 
         tk['lut_dim'] = _lut_memory_bytes(node, safety_margin=safety_gap)
-        tk['l1_lut_offset'] = buffer_l1_all
+        # the int16 LUT must start 4-byte aligned (after an odd-sized W/bias buffer it was not, and the cores read it
+        # wrong: shufflenet_case 3); the start moves inside the safety margin _lut_memory_bytes already reserves
+        tk['l1_lut_offset'] = (buffer_l1_all + 3) // 4 * 4
+        assert tk['lut_dim'] == 0 or safety_gap >= 3
         tk['l1_im2col_offset'] = buffer_l1_all + tk['lut_dim']
         tk['buffer_l1_total'] = tk['l1_im2col_offset'] + tk['im2col_dim']
 
