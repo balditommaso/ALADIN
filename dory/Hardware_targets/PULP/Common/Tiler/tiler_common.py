@@ -2,6 +2,11 @@ from typing import Any
 
 
 CLUSTER_SIZES = (2, 4, 8)       # num_cores: the cores of the PULP cluster the network is generated for
+# the L1 layout of Layer2D_template_writer besides the buffers: 8-byte gaps between them, 40 bytes in all, and 8 more
+# around a LUT (its start aligned to 4 bytes); every tiler path budgets them, or the writer refuses a tile the tiler
+# accepted ("the tiler under-counted it")
+L1_LAYOUT_GAPS = 40
+LUT_MARGIN = 8
 
 
 def check_num_cores(num_cores: int) -> None:
@@ -24,6 +29,18 @@ def l1_stacks_bytes(hw_description: dict, num_cores: int) -> int:
     """
     stacks = hw_description["HW specific parameters"]
     return stacks["accelerator core0 stack"] + (num_cores - 1) * stacks["accelerator core1-7 stack"]
+
+
+def depthwise_im2col_bytes(num_cores: int, kernel_w: int, rows: Any, pad_top: int, pad_bottom: int, pad_left: int,
+                           precision_parallelism: int) -> Any:
+    """
+    L1 the pulp-nn depthwise im2col takes, pulp_nn_depthwise_*'s im2col_size per core and per channel of a sub-byte
+    group: kernel_w values of each input row and padding row, then a tail for the 4-byte stores that fill it, which run
+    4 * ceil(kernel_w / 4) - kernel_w bytes past a row (plus the left padding in the first column): with a tail of
+    kernel_w, a 1-wide kernel wrote into the next core's region. rows may be an OR-tools expression (the tile height).
+    """
+    tail = max(kernel_w, 4 * -(-kernel_w // 4) - kernel_w + pad_left)
+    return num_cores * (kernel_w * (rows + pad_top + pad_bottom) + tail) * precision_parallelism
 
 
 class PULPTilerCommon:

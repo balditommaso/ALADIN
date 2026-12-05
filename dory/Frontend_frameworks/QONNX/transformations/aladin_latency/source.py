@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Union
+from typing import Any, List, Union
 
 from .config import AutoSpecConfig
-from .descriptors import NodeSourceMetadata
+from .descriptors import NodeSourceMetadata, is_depthwise_conv
 
 
 def _node_source_candidates(node: Any, config: AutoSpecConfig) -> List[Path]:
@@ -32,33 +32,8 @@ def parse_generated_layer_source(source: str, *, source_path: Union[str, None]=N
     kernel_name = kernel_matches[0] if kernel_matches else None
     total_tiles_match = re.search('\\btotal_tiles\\s*=\\s*(\\d+)\\s*;', source)
     total_tiles = int(total_tiles_match.group(1)) if total_tiles_match else None
-    offsets: Dict[str, int] = {}
-    pointer_variables = {
-        'input': 'x',
-        'output': 'y',
-        'weights': 'W',
-        'bias': 'b',
-        'im2col': 'im2col',
-        'wt_buffer': 'wt_buffer',
-    }
-    for role, variable in pointer_variables.items():
-        match = re.search(f'\\b{re.escape(variable)}\\s*=\\s*[^;]*?\\bl1_buffer\\s*\\+\\s*\\(?\\s*(\\d+)', source)
-        if match:
-            offsets[role] = int(match.group(1))
-    for variable in ('x2', 'x_2', 'x_second', 'x2_input'):
-        match = re.search(
-            f'\\b{re.escape(variable)}\\s*=\\s*[^;]*?\\bl1_buffer\\s*\\+\\s*\\(?\\s*(\\d+)',
-            source,
-        )
-        if match:
-            offsets['second_input'] = int(match.group(1))
-            break
-    if 'wt_buffer' not in offsets:
-        wt_match = re.search(r'\b(?:pWtBuffer|wt_buffer|pWt)\s*=\s*[^;]*?\bl1_buffer\s*\+\s*\(?\s*(\d+)', source)
-        if wt_match:
-            offsets['wt_buffer'] = int(wt_match.group(1))
-    control_events = {'dma_allocations': len(re.findall('\\bdory_dma_allocate\\s*\\(', source)), 'dma_frees': len(re.findall('\\bdory_dma_free\\s*\\(', source)), 'kernel_calls': len(kernel_matches)}
-    return NodeSourceMetadata(source_path=source_path, kernel_name=kernel_name, total_tiles=total_tiles, l1_offsets=offsets, team_barriers_outside_kernel=len(re.findall('\\bpi_cl_team_barrier\\s*\\(', source)), control_events=control_events)
+    control_events ={'dma_allocations': len(re.findall('\\bdory_dma_allocate\\s*\\(', source)), 'dma_frees': len(re.findall('\\bdory_dma_free\\s*\\(', source)), 'kernel_calls': len(kernel_matches)}
+    return NodeSourceMetadata(source_path=source_path, kernel_name=kernel_name, total_tiles=total_tiles, team_barriers_outside_kernel=len(re.findall('\\bpi_cl_team_barrier\\s*\\(', source)), control_events=control_events)
 
 
 def load_generated_source_metadata(node: Any, config: AutoSpecConfig) -> NodeSourceMetadata:
@@ -98,9 +73,5 @@ def infer_pulp_kernel_name(node: Any) -> Union[str, None]:
     groups = int(getattr(node, 'group', 1) or 1)
     input_channels = int(getattr(node, 'input_channels', 1) or 1)
     output_channels = int(getattr(node, 'output_channels', 1) or 1)
-    is_depthwise = (
-        groups == input_channels
-        and output_channels % max(1, input_channels) == 0
-    )
-    family = 'depthwise' if is_depthwise else 'conv'
+    family = 'depthwise' if is_depthwise_conv(groups, input_channels, output_channels) else 'conv'
     return f'pulp_nn_{family}_{input_code}_{output_code}_{weight_code}'

@@ -3,47 +3,10 @@ from __future__ import annotations
 from math import ceil
 
 import numpy as np
-from typing import Any, Dict, List, Mapping, Union
+from typing import Any, List
 
-from ..config import AutoSpecConfig
-from ..descriptors import DMATransferSpec, KernelComputeSpec, L1RegionSpec, NodeExecutionSpec, PartitionStrategy
-from ..utils import align_up, nonnegative_int
-
-
-def infer_l1_offsets(node: Any, kernel: KernelComputeSpec, config: AutoSpecConfig) -> Dict[str, int]:
-    """
-    Produce one deterministic packed layout when source offsets are missing.
-
-    This is a conservative approximation. The generated source parser should
-    be preferred because bank conflicts depend on offsets modulo the bank
-    interleaving period.
-    """
-    alignment = config.l1_alignment_bytes
-    guard = config.l1_guard_bytes
-    input_size = nonnegative_int(getattr(node, 'input_activation_memory', 0))
-    second_input_size = nonnegative_int(
-        getattr(node, 'second_input_activation_memory', 0)
-    )
-    output_size = nonnegative_int(getattr(node, 'output_activation_memory', 0))
-    weight_size = nonnegative_int(getattr(node, 'weight_memory', 0))
-    bias_size = nonnegative_int(getattr(node, 'bias_memory', 0))
-    offsets: Dict[str, int] = {'input': 0}
-    cursor = input_size
-    if second_input_size:
-        offsets['second_input'] = align_up(cursor + guard, alignment)
-        cursor = offsets['second_input'] + second_input_size
-    offsets['output'] = align_up(cursor + guard, alignment)
-    cursor = offsets['output'] + output_size
-    offsets['weights'] = align_up(cursor + guard, alignment)
-    cursor = offsets['weights'] + weight_size
-    if bias_size:
-        offsets['bias'] = align_up(cursor + guard, alignment)
-        cursor = offsets['bias'] + bias_size
-    offsets['im2col'] = align_up(cursor, max(4, alignment))
-    if kernel.is_depthwise:
-        cursor = offsets['im2col'] + kernel.im2col_bytes_per_core * 8
-        offsets['wt_buffer'] = align_up(cursor + guard, max(4, alignment))
-    return offsets
+from ..descriptors import DMATransferSpec, KernelComputeSpec, NodeExecutionSpec, is_depthwise_conv
+from ..utils import nonnegative_int
 
 
 def make_pulp_conv_kernel_spec(
@@ -65,15 +28,9 @@ def make_pulp_conv_kernel_spec(
     ).lower()
     is_depthwise = (
         'depthwise' in name_lower
-        or (
-            groups == input_channels
-            and output_channels % max(1, input_channels) == 0
-        )
+        or is_depthwise_conv(groups, input_channels, output_channels)
     )
     kernel_kind = 'depthwise' if is_depthwise else ('grouped_conv' if groups > 1 else 'standard_conv')
-    partition_strategy: PartitionStrategy = (
-        'pulp_nn_depthwise_channels' if is_depthwise else 'pulp_nn_spatial'
-    )
     return KernelComputeSpec(
         name=kernel_name,
         input_height=int(node.input_dimensions[0]),
@@ -99,7 +56,6 @@ def make_pulp_conv_kernel_spec(
         flag_relu=flag_relu,
         flag_batch_norm=flag_batch_norm,
         has_bias=nonnegative_int(getattr(node, 'bias_memory', 0)) > 0,
-        partition_strategy=partition_strategy,
         weight_zero_fraction=weight_zero_fraction(node),
         input_zero_fraction=float(getattr(node, 'input_zero_fraction', 0.0) or 0.0),
     )
@@ -123,7 +79,6 @@ def make_single_tile_dory_conv_spec(
     node: Any,
     kernel_name: str,
     *,
-    l1_offsets: Union[Mapping[str, int], None] = None,
     flag_relu: bool = True,
     flag_batch_norm: bool = False,
 ) -> NodeExecutionSpec:
@@ -134,8 +89,6 @@ def make_single_tile_dory_conv_spec(
         flag_relu=flag_relu,
         flag_batch_norm=flag_batch_norm,
     )
-
-    is_lut = kernel.implementation == "lut"
 
     input_pixel_bytes = ceil(
         kernel.input_channels * kernel.input_bits / 8
@@ -152,16 +105,6 @@ def make_single_tile_dory_conv_spec(
 
     bias_bytes = nonnegative_int(
         getattr(node, "bias_memory", 0)
-    )
-
-    l1 = (
-        getattr(node, "tiling_dimensions", {})
-        .get("L1", {})
-    )
-    lut_bytes = (
-        nonnegative_int(l1.get("lut_memory", 0))
-        if is_lut
-        else 0
     )
 
     transfers: List[DMATransferSpec] = []
@@ -209,18 +152,7 @@ def make_single_tile_dory_conv_spec(
         ),
     ])
 
-    if is_lut and lut_bytes:
-        transfers.append(
-            DMATransferSpec(
-                name="lut",
-                direction="L2_TO_L1",
-                number_of_2d_copies=1,
-                number_of_1d_copies=1,
-                length_1d_copy=lut_bytes,
-                logical_bytes=lut_bytes,
-            )
-        )
-
+    # no LUT transfer: core 0 fills the LUT in L1 (layer_L2_c_conv_template.c.t)
     transfers.append(
         DMATransferSpec(
             name="output",
@@ -236,51 +168,10 @@ def make_single_tile_dory_conv_spec(
         )
     )
 
-    offsets = dict(l1_offsets or {})
-
-    regions: Dict[str, L1RegionSpec] = {
-        "input": L1RegionSpec(
-            "input",
-            offsets.get("input", 0),
-            nonnegative_int(node.input_activation_memory),
-        ),
-        "output": L1RegionSpec(
-            "output",
-            offsets.get("output", 0),
-            nonnegative_int(node.output_activation_memory),
-        ),
-        "weights": L1RegionSpec(
-            "weights",
-            offsets.get("weights", 0),
-            nonnegative_int(node.weight_memory),
-        ),
-        "im2col": L1RegionSpec(
-            "im2col",
-            offsets.get("im2col", 0),
-            kernel.im2col_bytes_per_core,
-            per_core_stride_bytes=kernel.im2col_bytes_per_core,
-        ),
-    }
-
-    if bias_bytes:
-        regions["bias"] = L1RegionSpec(
-            "bias",
-            offsets.get("bias", 0),
-            bias_bytes,
-        )
-
-    # NEW: LUT memory region.
-    if is_lut and lut_bytes:
-        regions["lut"] = L1RegionSpec(
-            "lut",
-            offsets.get("lut", 0),
-            lut_bytes,
-        )
-
     return NodeExecutionSpec(
         dma_transfers=tuple(transfers),
         compute_kernel=kernel,
-        l1_regions=regions,
+        bias_bytes=bias_bytes,
         total_tiles=1,
         team_barriers_outside_kernel=4,
         team_barriers_inside_kernel=1,
@@ -296,7 +187,6 @@ def make_single_tile_dory_depthwise_spec(
     node: Any,
     kernel_name: str,
     *,
-    l1_offsets: Union[Mapping[str, int], None] = None,
     flag_relu: bool = True,
     flag_batch_norm: bool = False,
 ) -> NodeExecutionSpec:
@@ -327,43 +217,10 @@ def make_single_tile_dory_depthwise_spec(
                 )
             )
 
-    offsets = dict(l1_offsets or {})
-    im2col_stride = kernel.im2col_bytes_per_core
-    wt_buffer_stride = 2 * kernel.kernel_height * kernel.kernel_width
-    regions: Dict[str, L1RegionSpec] = {
-        'input': L1RegionSpec(
-            'input', offsets.get('input', 0),
-            nonnegative_int(getattr(node, 'input_activation_memory', 0)),
-        ),
-        'output': L1RegionSpec(
-            'output', offsets.get('output', 0),
-            nonnegative_int(getattr(node, 'output_activation_memory', 0)),
-        ),
-        'weights': L1RegionSpec(
-            'weights', offsets.get('weights', 0),
-            nonnegative_int(getattr(node, 'weight_memory', 0)),
-        ),
-        'im2col': L1RegionSpec(
-            'im2col', offsets.get('im2col', 0),
-            im2col_stride,
-            per_core_stride_bytes=im2col_stride,
-        ),
-        'wt_buffer': L1RegionSpec(
-            'wt_buffer', offsets.get('wt_buffer', offsets.get('im2col', 0) + im2col_stride * 8),
-            wt_buffer_stride,
-            per_core_stride_bytes=wt_buffer_stride,
-        ),
-    }
-    bias_bytes = nonnegative_int(getattr(node, 'bias_memory', 0))
-    if bias_bytes:
-        regions['bias'] = L1RegionSpec(
-            'bias', offsets.get('bias', 0), bias_bytes
-        )
-
     return NodeExecutionSpec(
         dma_transfers=tuple(transfers),
         compute_kernel=kernel,
-        l1_regions=regions,
+        bias_bytes=nonnegative_int(getattr(node, 'bias_memory', 0)),
         total_tiles=1,
         team_barriers_outside_kernel=4,
         team_barriers_inside_kernel=1,

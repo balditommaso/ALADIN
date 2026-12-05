@@ -1,13 +1,13 @@
 import math
 from mako.template import Template
-import re
 from collections import OrderedDict
 import numpy as np
 import sys
 import os
 
 from dory.Parsers.HW_node import HW_node, lut_bytes
-from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import l1_stacks_bytes
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import (L1_LAYOUT_GAPS, LUT_MARGIN, depthwise_im2col_bytes,
+                                                                   l1_stacks_bytes)
 
 
 
@@ -42,20 +42,15 @@ def _standard_conv_im2col_bytes(
     return 2 * int(num_cores) * int(kernel_h) * int(kernel_w) * int(tile_n_in)
 
 
-def _depthwise_im2col_bytes(
-    num_cores: int, 
-    kernel_w: str | int, 
-    tile_h_in: str | int, 
-    pad_top: str | int, 
-    pad_bottom: str | int, 
-    precision_parallelism: str | int
-) -> int:
-    """Scratch bytes of the pulp-nn depthwise im2col: per core dim_kernel_x * (dim_in_y + pads) + dim_kernel_x."""
-    return (
-        int(num_cores)
-        * (int(kernel_w) * (int(tile_h_in) + int(pad_top) + int(pad_bottom)) + int(kernel_w))
-        * int(precision_parallelism)
-    )
+def depthwise_weight_buffer_bytes(num_cores: int, kernel_h: int, kernel_w: int, x_bits: int, y_bits: int,
+                                  w_bits: int) -> int:
+    """
+    Bytes where pulp_nn_depthwise_* unpacks sub-byte weights (pWtBuffer, after im2col): per core, the kernel taps of
+    the 8 / min(bits) channels it computes at once; 8-bit weights are read in place.
+    """
+    if w_bits >= 8:
+        return 0
+    return num_cores * kernel_h * kernel_w * (8 // min(x_bits, y_bits, w_bits))
 
 
 def l2_layer_template(
@@ -82,28 +77,14 @@ def l2_layer_template(
     p = node.pads
     
     # compute convolution overlap for border handling
-    conv_overlap_h = 2 * (ks[0] // 2) + ks[0] % 2 - 1 - (s[0] - 1)
     conv_overlap1 = 2 * (ks[0] // 2) + ks[0] % 2 - 1 - (s[0] - 1)
     conv_overlap2 = 2 * (ks[1] // 2) + ks[1] % 2 - 1 - (s[1] - 1)
     
     # padding
     padding_top, padding_left, padding_bottom, padding_right = p
-    
-    # layer naming
-    name_layer = node.prefixed_name + '.h'
-    
+
     tk = OrderedDict([])
-    
-    # identify the first layer
-    if (re.search('.0', name_layer)):
-        try:
-            int(re.search('.0', name_layer).group())
-            tk['first_layer'] = 0
-        except ValueError:
-            tk['first_layer'] = 1
-    else:
-        tk['first_layer'] = 0
-        
+
     # misc falg and metadata
     tk['ULTRA_VERBOSE'] = False
     tk['verbose_log'] = ""
@@ -169,6 +150,21 @@ def l2_layer_template(
     ds_W = node.weight_bits
     ds_bias = node.bias_bits
 
+    # tiles the kernels cannot compute, refused instead of computed wrong
+    if "Addition" in node.name and (tile_n_in * tile_w_in) % 4:
+        # pulp_nn_add_* adds 4 values at a time without a tail: the last values of a core's rows stay unwritten
+        raise NotImplementedError(
+            f"{node.name}: rows of {tile_n_in} channels x {tile_w_in} columns, the add kernel adds 4 values at a time"
+        )
+    if "Conv" in node.name and node.group > 1 and padding_left > 0 and \
+            fs2 - padding_left + (padding_left - 1) // s[1] * s[1] > tile_w_in:
+        # pulp_nn_depthwise_*: a left-padded window that also runs past the input's right edge gets the next row's
+        # values instead of zeros (e.g. 3x3, padding 1, on a 1-wide input)
+        raise NotImplementedError(
+            f"{node.name}: a {fs2}-wide depthwise window with left padding {padding_left} on a {tile_w_in}-wide input: "
+            f"the kernel fills its right padding with the next row"
+        )
+
     dt_x = node.input_activation_type
     dt_y = node.output_activation_type
     dt_act = node.constant_type
@@ -177,6 +173,12 @@ def l2_layer_template(
      # variant for addition layer
     if "Addition" in node.name:
         ds_x2 = node.second_input_activation_bits
+        if ds_x2 != ds_x:
+            # the add templates move and place x2 with x's tile sizes; only its strides use ds_x2
+            raise NotImplementedError(
+                f"{node.name}: addition of {ds_x}-bit and {ds_x2}-bit inputs, the add template moves both inputs "
+                f"with the first one's tile sizes"
+            )
         dt_x2 = node.second_input_activation_type
         tk["data_type_x2"] = dt_x2
         tk['x_data_size_byte2'] = ds_x2
@@ -410,14 +412,15 @@ def l2_layer_template(
                 num_cores, fs1, fs2, tile_n_in
             )
         else:
-            tk['im2col_dim'] = _depthwise_im2col_bytes(
-                num_cores, fs2, tile_h_in, padding_top, padding_bottom, precision_parallelism   # kernel width, input tile height
+            tk['im2col_dim'] = depthwise_im2col_bytes(   # kernel width, input tile height
+                int(num_cores), int(fs2), int(tile_h_in), int(padding_top), int(padding_bottom), int(padding_left),
+                int(precision_parallelism)
             )
 
         if "FullyConnected" in node.name:
             tk['im2col_dim'] = 0
 
-        tk['lut_dim'] = _lut_memory_bytes(node, safety_margin=safety_gap)
+        tk['lut_dim'] = _lut_memory_bytes(node, safety_margin=LUT_MARGIN)
         # the int16 LUT must start 4-byte aligned (after an odd-sized W/bias buffer it was not, and the cores read it
         # wrong: shufflenet_case 3); the start moves inside the safety margin _lut_memory_bytes already reserves
         tk['l1_lut_offset'] = (buffer_l1_all + 3) // 4 * 4
@@ -434,7 +437,7 @@ def l2_layer_template(
             y_buffer_size,
             tk['k_tile_size_byte'],
             tk['lambda_tile_size_byte'],
-            40,
+            L1_LAYOUT_GAPS,
             tk['b_size_byte'],
         ))
         tk['im2col_dim'] = 0
@@ -449,7 +452,7 @@ def l2_layer_template(
             y_buffer_size,
             tk['k_tile_size_byte'],
             tk['lambda_tile_size_byte'],
-            40,
+            L1_LAYOUT_GAPS,
             tk['b_size_byte'],
         ))
         tk['im2col_dim'] = 0
@@ -489,10 +492,9 @@ def l2_layer_template(
     tk['dilations'] = node.dilations
 
     # the layer must fit the L1 tile buffer of network.c (what the tilers budget): a layout past its end overwrites
-    # the end of L1 at run time; depthwise kernels also unpack weights after im2col (pwt_buffer: per core
-    # kernel_h * kernel_w << log2(8 / weight bits), pulp_nn_depthwise_*)
+    # the end of L1 at run time; depthwise kernels also unpack sub-byte weights after im2col
     if "Conv" in node.name and DW == 1:
-        tk['buffer_l1_total'] += num_cores * fs1 * fs2 * max(1, 8 // ds_W)
+        tk['buffer_l1_total'] += depthwise_weight_buffer_bytes(num_cores, fs1, fs2, ds_x, ds_y, ds_W)
     l1_buffer = node.HW_description["memory"]["L1"]["dimension"] - l1_stacks_bytes(node.HW_description, num_cores)
     if tk['buffer_l1_total'] > l1_buffer:
         raise ValueError(

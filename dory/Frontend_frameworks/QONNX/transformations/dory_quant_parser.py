@@ -84,8 +84,17 @@ def avg_pool_window(mw: ModelWrapper, node: NodeProto) -> int:
 
 def replace_quant(mw: ModelWrapper, node: NodeProto) -> str:
     prev_node = mw.find_producer(node.input[0])
+    if get_by_name(node.attribute, "narrow").i:     # weights' narrow Quants are folded before (FoldStaticQuant)
+        raise NotImplementedError(
+            f"{node.name}: narrow-range activation Quant, the kernels clip to the full range of the output type"
+        )
 
     if prev_node is not None and prev_node.op_type == "Relu":
+        # the Quant's clip replaces the ReLU only when its range starts at 0
+        if get_by_name(node.attribute, "signed").i:
+            raise NotImplementedError(
+                f"{node.name}: Relu -> signed Quant is not supported, the ReLU would be lost"
+            )
         relu_input = prev_node.input[0]
         node.input[0] = relu_input
         mw.graph.node.remove(prev_node)

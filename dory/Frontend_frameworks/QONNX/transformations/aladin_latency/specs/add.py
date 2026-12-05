@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, List, Mapping
+from typing import Any, List
 
 from ..config import AutoSpecConfig
-from ..descriptors import AddKernelSpec, DMATransferSpec, L1RegionSpec, NodeExecutionSpec
+from ..descriptors import AddKernelSpec, DMATransferSpec, NodeExecutionSpec
 from ..utils import nonnegative_int
 
 
@@ -31,7 +31,6 @@ def make_add_kernel_spec(node: Any, kernel_name: str) -> AddKernelSpec:
 def make_add_execution_spec(
     node: Any,
     kernel_name: str,
-    offsets: Mapping[str, int],
     config: AutoSpecConfig,
 ) -> NodeExecutionSpec:
     kernel = make_add_kernel_spec(node, kernel_name)
@@ -58,16 +57,8 @@ def make_add_execution_spec(
             length_1d_copy=output_bytes, logical_bytes=output_bytes,
         ))
 
-    regions = {
-        'input': L1RegionSpec('input', int(offsets.get('input', 0)), input1_bytes),
-        'second_input': L1RegionSpec(
-            'second_input', int(offsets.get('second_input', 0)), input2_bytes
-        ),
-        'output': L1RegionSpec('output', int(offsets.get('output', 0)), output_bytes),
-    }
     return NodeExecutionSpec(
         dma_transfers=tuple(transfers), compute_kernel=kernel,
-        l1_regions=regions,
         total_tiles=1, team_barriers_outside_kernel=4,
         team_barriers_inside_kernel=1,
         control_events={'dma_allocations': 1, 'dma_frees': 1, 'kernel_calls': 1},

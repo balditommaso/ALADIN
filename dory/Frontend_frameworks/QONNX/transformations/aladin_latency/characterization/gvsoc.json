@@ -82,7 +82,6 @@
     "level_name": "L1",
     "compute_mode": "shape_aware",
     "unknown_geometry_dma_redundancy_factor": 1.05,
-    "max_dma_redundancy_factor": 2.0,
-    "use_generated_tile_count_first": true
+    "max_dma_redundancy_factor": 2.0
   }
 }

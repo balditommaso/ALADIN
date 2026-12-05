@@ -37,6 +37,7 @@ sys.path.insert(0, ROOT)
 import dory.Frontend_frameworks.QONNX.transformations.aladin_latency_model as alm
 from dory.Frontend_frameworks.QONNX.Parser import onnx_manager as frontend
 from dory.Frontend_frameworks.QONNX.transformations.aladin_trace_model import ImplementationAwareTrace
+from dory.Hardware_targets.PULP.PULP_L2.HW_Parser import NotSchedulable
 from dory.Utils.gvsoc import measure_code_reserve, measure_program_size, run_board, run_gvsoc
 from dory.Utils.integer_reference import check_output, set_checksums, simulate, write_input
 
@@ -47,6 +48,7 @@ PLATFORMS = {       # numbered as in the CSV names
 }
 APP = "./application"
 REF_DIR = "./output/reference"
+TIMING_COLUMNS = ["model", "platform", "generation_s", "estimate_s", "measurement_s", "hardware"]
 
 
 def step1(model_path, name, out):
@@ -97,7 +99,7 @@ def estimate(hw_graph, hardware, platform, characterization, code_dir):
                           "hardware": hardware} for node, r in zip(hw_graph, results)])
 
 
-def step3(name, p, hw_graph, platform, args):
+def step3(name, p, hw_graph, platform, args, estimated_path):
     """
     The analytical latency estimate of every layer (no calibration: scripts/calibrate.py fits it on measurements of
     other configurations), with its calibration family and the target; the generated sources and the generation
@@ -105,13 +107,14 @@ def step3(name, p, hw_graph, platform, args):
     """
     characterization = "zcu102" if args.run_on == "board" else "gvsoc"
     estimate(hw_graph, args.hardware, platform, characterization, os.path.join(APP, "src")).to_csv(
-        os.path.join(args.output, f"STEP2_{name}_platform {p}_latency.csv"), index=False)
+        estimated_path, index=False)
     kept = os.path.join(args.output, "apps", f"{name}_p{p}")
     shutil.rmtree(kept, ignore_errors=True)
     for d in ("src", "inc"):
         shutil.copytree(os.path.join(APP, d), os.path.join(kept, d))
     with open(os.path.join(kept, "generation.json"), "w") as f:
-        json.dump({"hardware": args.hardware, "config": args.config, "platform": platform}, f, indent=1)
+        json.dump({"hardware": args.hardware, "config": args.config, "platform": platform,
+                   "characterization": characterization}, f, indent=1)
 
 
 def tile_bytes(tile):
@@ -130,7 +133,7 @@ def step4(graph, tensors, platform, args, measured_path):
     with open("./logs/HW_related/json_files/06_DORY_HW_tiled_graph.json") as f:
         tiling = json.load(f)["graph"]
     rows = [line.strip().split(",") for line in stdout.splitlines() if line.startswith("PERF_LOG")]
-    with open(measured_path, "w", newline="") as f:
+    with open(measured_path + ".tmp", "w", newline="") as f:     # complete or absent: renamed once written
         writer = csv.writer(f)
         writer.writerow(["layer_name", "MACs", "num_cycles", "MAC_per_cycle", "num_cores", "L1_mem", "L2_mem",
                          "L1_tiling", "L2_tiling"])
@@ -139,6 +142,7 @@ def step4(graph, tensors, platform, args, measured_path):
             writer.writerow([layer_name, int(macs), int(cycles), float(perf), int(cores), platform["L1_capacity"],
                              platform["L2_capacity"], tile_bytes(layer["Tiling_parameters"]["L1"]),
                              tile_bytes(layer["Tiling_parameters"]["L2"])])
+    os.replace(measured_path + ".tmp", measured_path)
 
 
 def generate_on(model_path, platform, args):
@@ -150,7 +154,9 @@ def generate_on(model_path, platform, args):
     try:
         return step2(model_path, platform, args)
     except Exception as l2_error:
-        if args.run_on == "board":
+        # only a model that does not fit the L2: a schedule that does not fit, or a program the linker found too big
+        # (any other error, e.g. a compiler crash, is no reason to measure the model with L3 transfers)
+        if args.run_on == "board" or not (isinstance(l2_error, NotSchedulable) or "overflowed" in str(l2_error)):
             raise
         lines = str(l2_error).splitlines()        # the reason: a schedule that does not fit, or the link's overflow
         reason = next((line for line in lines if "overflowed by" in line or "not schedulable" in line), lines[0])
@@ -192,6 +198,12 @@ def main():
         for p in args.platform:
             print(f"\n=== {name}, platform {p} ({args.requested_hardware}, {args.run_on})", flush=True)
             measured_path = os.path.join(args.output, f"STEP3_paltform {p}_{name}.csv")   # sic: plot.ipynb's name
+            estimated_path = os.path.join(args.output, f"STEP2_{name}_platform {p}_latency.csv")
+            # a run that fails leaves none of its results, not the previous run's next to new ones (the plots pick a
+            # campaign by its STEP3 files); without a measurement the previous one stays, estimated again
+            for stale in [estimated_path] + ([measured_path] if args.run_on != "none" else []):
+                if os.path.exists(stale):
+                    os.remove(stale)
             try:
                 times = {"model": name, "platform": p}
                 started = time.perf_counter()
@@ -200,7 +212,7 @@ def main():
                 times["generation_s"] = time.perf_counter() - started      # frontend, DORY scheduling, code
                 print(f"    target: {args.hardware}", flush=True)
                 started = time.perf_counter()
-                step3(name, p, hw_graph, PLATFORMS[p], args)
+                step3(name, p, hw_graph, PLATFORMS[p], args, estimated_path)
                 times["estimate_s"] = time.perf_counter() - started        # the latency model (and keeping the app)
                 if args.run_on != "none":
                     started = time.perf_counter()
@@ -208,7 +220,9 @@ def main():
                     times["measurement_s"] = time.perf_counter() - started  # build and run on GVSoC or the board
                 times["hardware"] = args.hardware
                 timing_path = os.path.join(args.output, "timing.csv")
-                pd.DataFrame([times]).to_csv(timing_path, mode="a", header=not os.path.exists(timing_path), index=False)
+                # fixed columns: without a measurement, measurement_s is empty, not the next column's value
+                pd.DataFrame([times], columns=TIMING_COLUMNS).to_csv(
+                    timing_path, mode="a", header=not os.path.exists(timing_path), index=False)
                 print(f"=== {name}, platform {p}: done", flush=True)
             except Exception:
                 traceback.print_exc()

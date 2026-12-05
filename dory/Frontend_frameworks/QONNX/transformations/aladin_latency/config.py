@@ -68,20 +68,11 @@ class AutoSpecConfig:
     generated_code_dir: Union[str, Path, None] = None
     source_suffix: str = '.c'
     parse_generated_code: bool = True
-    l1_alignment_bytes: int = 8
-    l1_guard_bytes: int = 8
     default_team_barriers_outside_kernel: int = 4
     default_team_barriers_inside_pulp_conv: int = 1
     default_dma_allocations: int = 1
     default_dma_frees: int = 1
     default_kernel_calls: int = 1
-    block_dma_and_compute: bool = True
-
-    def __post_init__(self) -> None:
-        if self.l1_alignment_bytes <= 0:
-            raise ValueError('l1_alignment_bytes must be positive')
-        if self.l1_guard_bytes < 0:
-            raise ValueError('l1_guard_bytes cannot be negative')
 
 
 @dataclass(frozen=True)
@@ -102,7 +93,6 @@ class TilingModelConfig:
     compute_mode: Literal['full_layer', 'shape_aware'] = 'full_layer'
     unknown_geometry_dma_redundancy_factor: float = 1.05
     max_dma_redundancy_factor: float = 4.0
-    use_generated_tile_count_first: bool = True
 
     def __post_init__(self) -> None:
         if not self.level_name:

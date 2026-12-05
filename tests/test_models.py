@@ -31,6 +31,8 @@ from qonnx.transformation.infer_shapes import InferShapes
 from dory.Frontend_frameworks.QONNX.Parser import onnx_manager as frontend
 from dory.Hardware_targets.PULP.Common.memory_plan import check as check_plan, plan_activations
 from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import l1_stacks_bytes
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_add import Tiler_Add_PULP
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_pool2d import Tiler_Pool2D_PULP
 from dory.Hardware_targets.PULP.Common.views import DATA_MOVEMENT_LAYERS, resolve_views
 from dory.Hardware_targets.PULP.PULP_L2.HW_Parser import NotSchedulable
 from dory.Utils.core_utilization import utilization
@@ -39,6 +41,7 @@ from dory.Utils.gvsoc import (
     l2_buffer_offset, l2_footprint, measure_code_reserve, measure_program_size, run_board, run_gvsoc,
 )
 from dory.Utils.integer_reference import check_output, set_checksums, simulate, write_input
+from dory.Utils.Templates_writer.Layer2D_template_writer import depthwise_weight_buffer_bytes, l2_layer_template
 
 # as in notebooks/aladin.ipynb (dory_config, meta_platforms)
 CONFIG = {"BNRelu_bits": 32, "code reserved space": 150000, "input_bits": 8, "input_signed": False}
@@ -151,6 +154,206 @@ def test_concat_needs_same_quantization(tmp_path):
         frontend(model, dict(CONFIG)).full_graph_parsing()
 
 
+def test_relu_before_signed_quant_refused(smallest_model, tmp_path):
+    """
+    The frontend folds a ReLU into the next Quant, whose clip then does the ReLU's job; a signed Quant would keep the
+    negative values, so the frontend refuses it instead of running a network without its ReLU.
+    """
+    mw = ModelWrapper(smallest_model)
+    quant = next((n for n in mw.graph.node if n.op_type == "Quant"
+                  and (p := mw.find_producer(n.input[0])) is not None and p.op_type == "Relu"), None)
+    if quant is None:
+        pytest.skip(f"{smallest_model}: no Relu -> Quant")
+    next(a for a in quant.attribute if a.name == "signed").i = 1
+    model = str(tmp_path / "relu_signed_quant.onnx")
+    mw.save(model)
+    with pytest.raises(NotImplementedError, match="the ReLU would be lost"):
+        frontend(model, dict(CONFIG)).full_graph_parsing()
+
+
+def test_frontend_keeps_its_graphs(smallest_model, tmp_path):
+    """
+    The QONNX frontend's intermediate graphs (A_ to D_) stay in their log folder (in logs/Frontend, DORY's Printer
+    deleted them right after), and a log path with a space removes that folder only (an unquoted rm -rf removed
+    "logs/with" too).
+    """
+    (tmp_path / "logs" / "with").mkdir(parents=True)
+    (tmp_path / "logs" / "with" / "keep").write_text("not the frontend's")
+    frontend(smallest_model, dict(CONFIG)).full_graph_parsing()
+    frontend(smallest_model, dict(CONFIG), log="./logs/with space").full_graph_parsing()
+    for log in ("QONNX", "with space"):
+        assert len(list((tmp_path / "logs" / log / "onnx_files").glob("*.onnx"))) >= 4
+    assert (tmp_path / "logs" / "with" / "keep").exists()
+
+
+def test_rename_links_every_concat_input():
+    """
+    RenameTensorsSequentially orders the graph and renames its tensors: a Concat comes after all of its producers and
+    reads their renamed outputs, also its third input (only the first two were linked and renamed), while a
+    third input that no node produces (a conv's bias) keeps its name.
+    """
+    from onnx import TensorProto, helper
+    from dory.Frontend_frameworks.QONNX.transformations.rename_tensors import RenameTensorsSequentially
+    nodes = [helper.make_node("Relu", ["x"], ["a"]), helper.make_node("Concat", ["a", "b", "c"], ["y"], axis=1),
+             helper.make_node("Relu", ["x"], ["b"]), helper.make_node("Relu", ["x"], ["c"]),
+             helper.make_node("Conv", ["y", "w", "bias"], ["z"])]
+    value = lambda name, c: helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, c, 4, 4])
+    graph = helper.make_graph(nodes, "g", [value("x", 2)], [value("z", 2)], initializer=[
+        helper.make_tensor("w", TensorProto.FLOAT, [2, 6, 1, 1], [0.0] * 12),
+        helper.make_tensor("bias", TensorProto.FLOAT, [2], [0.0] * 2)])
+    model = ModelWrapper(helper.make_model(graph)).transform(RenameTensorsSequentially())
+    order = [n.op_type for n in model.graph.node]
+    concat = next(n for n in model.graph.node if n.op_type == "Concat")
+    produced = [o for n in model.graph.node[:order.index("Concat")] for o in n.output]
+    assert order.index("Concat") == 3 and sorted(concat.input) == sorted(produced)
+    assert next(n for n in model.graph.node if n.op_type == "Conv").input[2] == "bias"
+
+
+@pytest.mark.parametrize("after", ["Relu", "Add"])
+def test_narrow_activation_quant_refused(after, request, tmp_path):
+    """
+    The kernels clip activations to the full range of their type, the integer reference to the Quant's: a
+    narrow-range activation Quant (-127..127) is refused instead of failing the checksums without a reason (after an
+    Add, QONNX and the reference would even agree within its tolerance). Narrow weights are fine: folded before.
+    """
+    models = os.path.abspath(request.config.getoption("--models"))
+    source = os.path.join(models, "resnet_case 1.onnx" if after == "Add" else "DummyConv_im2col.onnx")
+    if not os.path.exists(source):
+        pytest.skip(f"no {source}")
+    mw = ModelWrapper(source)
+    quant = mw.find_consumer(next(n for n in mw.graph.node if n.op_type == after).output[0])
+    if quant.op_type == "Relu":                     # Add -> Relu -> Quant
+        quant = mw.find_consumer(quant.output[0])
+    assert quant.op_type == "Quant"
+    next(a for a in quant.attribute if a.name == "narrow").i = 1
+    model = str(tmp_path / "narrow_activation.onnx")
+    mw.save(model)
+    with pytest.raises(NotImplementedError, match="narrow-range"):
+        frontend(model, dict(CONFIG)).full_graph_parsing()
+
+
+def test_dead_static_quant_refused(smallest_model, tmp_path):
+    """A weight Quant whose output nothing reads is a broken graph: the frontend says so (a TypeError before)."""
+    mw = ModelWrapper(smallest_model)
+    conv = next(n for n in mw.graph.node if n.op_type == "Conv")
+    quant = mw.find_producer(conv.input[1])
+    conv.input[1] = quant.input[0]                  # the conv reads the float weights: the Quant is left dangling
+    model = str(tmp_path / "dead_weight_quant.onnx")
+    mw.save(model)
+    with pytest.raises(ValueError, match="dead leaf"):
+        frontend(model, dict(CONFIG)).full_graph_parsing()
+
+
+@pytest.mark.parametrize("layer, width, channels, error", [
+    ("Addition", 3, 6, "adds 4 values at a time"),                  # 18 values a row: 2 per row left unwritten
+    ("Convolution", 1, None, "fills its right padding with the next row"),     # 3x3 depthwise, padding 1
+])
+def test_writer_refuses_tiles_kernels_cannot_compute(layer, width, channels, error, request):
+    """
+    The template writer refuses the tiles the kernels compute wrong: an addition whose rows are not a multiple of 4
+    values (pulp_nn_add_* has no tail), a left-padded depthwise window that also runs past the input's right edge.
+    """
+    model = os.path.join(os.path.abspath(request.config.getoption("--models")), "efficientnet_case 2.onnx")
+    if not os.path.exists(model):
+        pytest.skip(f"no {model}")
+    graph, _ = l2_hw_graph(model)
+    node = next(n for n in graph if layer in n.name and (layer == "Addition" or (n.group > 1 and n.pads[1] > 0)))
+    tile = node.tiling_dimensions["L1"]["input_dimensions"]
+    node.tiling_dimensions["L1"]["input_dimensions"] = [channels or tile[0], tile[1], width]
+    with pytest.raises(NotImplementedError, match=error):
+        l2_layer_template(node, "mixed-sw")
+
+
+def test_depthwise_weight_buffer_matches_kernels():
+    """
+    The template writer's L1 check reserves the buffer where the depthwise kernels unpack sub-byte weights: per core,
+    what each XpulpV2 pulp_nn_depthwise_* offsets pWtBuffer by, for a 3x3 kernel on 8 cores (8-bit weights: unused).
+    """
+    kernels = sorted(pathlib.Path(TARGETS, "Backend_Kernels", "pulp-nn-mixed", "XpulpV2", "32bit", "src",
+                                  "Depthwise").glob("pulp_nn_depthwise*.c"))
+    assert kernels
+    for path in kernels:
+        source = path.read_text()
+        x_bits, y_bits, w_bits = (int(b) for b in re.findall(r"_[ui](\d)", path.stem))
+        per_core = 0
+        if len(re.findall(r"\bpWtBase\b", source)) > 1:          # the kernel writes the unpacked weights
+            shift = re.search(r"pWtBase = pWtBuffer \+ \(core_id \* \(kernel_size << (\d)\)\)", source)
+            per_core = 9 << int(shift.group(1))
+        assert depthwise_weight_buffer_bytes(8, 3, 3, x_bits, y_bits, w_bits) == 8 * per_core, path.stem
+
+
+def test_mixed_width_add_refused(request, tmp_path):
+    """
+    The add templates move both inputs with the first one's tile sizes (only the strides use the second's width), so
+    a 4-bit + 8-bit addition read the wrong pixels: code generation refuses it with its reason instead.
+    """
+    source = os.path.join(os.path.abspath(request.config.getoption("--models")), "resnet_case 1.onnx")
+    if not os.path.exists(source):
+        pytest.skip(f"no {source}")
+    mw = ModelWrapper(source)
+    add = next(n for n in mw.graph.node if n.op_type == "Add")
+    quant = mw.find_producer(add.input[1])
+    assert quant.op_type == "Quant" and int(mw.get_initializer(quant.input[3])) == 4
+    quant.input[3] = mw.make_new_valueinfo_name()               # its own bit width, 8, not the shared 4
+    mw.set_initializer(quant.input[3], np.array(8.0, dtype=np.float32))
+    model = str(tmp_path / "mixed_width_add.onnx")
+    mw.save(model)
+    with pytest.raises(NotImplementedError, match="addition of 4-bit and 8-bit inputs|addition of 8-bit and 4-bit"):
+        generate(model, PLATFORMS[0], tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["add", "pool"])
+def test_l1_tiles_budget_the_layout_gaps(kind):
+    """
+    The template writer places a layer's L1 buffers with 8-byte gaps, 40 bytes in all: a tiler that budgeted 0
+    (additions, a whole pool layer) or 20 (pool tiles) accepted tiles the writer then refused ("the tiler under-counted
+    it"). A layer that fits the L1 with 20 bytes to spare, but not with the gaps, must be tiled.
+    """
+    c, h, w = 16, 16, 16
+    out = [c, h, w] if kind == "add" else [c, h // 2, w // 2]       # a 2x2 / 2 max pool
+    full = c * h * w * (2 if kind == "add" else 1) + int(np.prod(out))
+    node = SimpleNamespace(
+        tiling_dimensions={"L2": {"input_dimensions": [c, h, w], "output_dimensions": out, "constants_memory": 0}},
+        input_activation_bits=8, second_input_activation_bits=8, output_activation_bits=8, kernel_shape=[2, 2],
+        strides=[2, 2], pads=[0, 0, 0, 0], constant_names=[], constant_bits=32,
+        HW_description={"memory": {"L1": {"dimension": full + 20}},
+                        "HW specific parameters": {"accelerator core0 stack": 0, "accelerator core1-7 stack": 0}})
+    tiler = (Tiler_Add_PULP if kind == "add" else Tiler_Pool2D_PULP)(
+        SimpleNamespace(HW_node=node, num_cores=8, double_buffering=2))
+    _, tile_in, _ = tiler.get_tiling(2)
+    assert tile_in != [c, h, w]
+
+
+@pytest.mark.parametrize("l2, from_l3", [(12000, True), (32000, True), (62000, False)])
+def test_pool_l3_input_tiles_cover_output(l2, from_l3):
+    """
+    A pool tiled at the L3 level runs h_out // rows equal tiles (the L3 template's n_tile_x for an input streamed from
+    L3, n_tile_y for an output written to it), so the output rows of a tile must divide h_out: 2x2/s2 on 60x60x16,
+    from L3 in 32 KB of L2, took 8-row input tiles (7 tiles of 4 rows); from L2 in 62 KB, 4-row output tiles (7 again):
+    output rows 28-29 were never computed.
+    """
+    c, hw, k, s = 16, 60, 2, 2
+    out = (hw - k) // s + 1
+    node = SimpleNamespace(kernel_shape=[k, k], strides=[s, s], pads=[0, 0, 0, 0], input_dimensions=[hw, hw],
+                           output_dimensions=[out, out], input_channels=c, output_channels=c,
+                           input_activation_bits=8, output_activation_bits=8, constant_names=[], constant_bits=32,
+                           input_activation_memory=c * hw * hw, output_activation_memory=c * out * out,
+                           constants_memory=0, L3_input=0, HW_description={"memory": {"L2": {"dimension": l2}}})
+    producer = SimpleNamespace(tiling_dimensions={    # a conv that writes its output to L3 4 rows at a time, or to L2
+        "L2": {"output_dimensions": [c, 4 if from_l3 else hw, hw], "output_activation_memory": l2},
+        "L3": {"output_dimensions": [c, hw, hw]}})
+    tiler = Tiler_Pool2D_PULP(SimpleNamespace(HW_node=node, previous_HW_node=producer, code_reserved_space=0,
+                                              num_cores=8))
+    _, (_, h_in, _), (_, h_out, _) = tiler.get_tiling(3)
+    if from_l3:
+        assert node.L3_input == 1 and h_in < hw
+        rows = (h_in - (k - 1) + (s - 1)) // s       # Layer2D_template_writer: h_out_L2, n_tile_x = out // rows
+        assert out % rows == 0
+    else:
+        assert node.L3_input == 0 and h_out < out    # the output goes to L3 in tiles: n_tile_y = out // h_out
+    assert out % h_out == 0
+
+
 @pytest.mark.parametrize("num_cores", [1, 3, 16])
 def test_cluster_sizes(smallest_model, num_cores):
     """The PULP cluster has 2, 4 or 8 cores: DORY rejects any other num_cores instead of tiling for it."""
@@ -167,6 +370,18 @@ def test_gvsoc(model, platform, tmp_path):
     stdout = run_gvsoc(str(tmp_path / "app"), platform["num_cores"])     # ~30 s normally; a hang fails at 300 s
     failures = check_output(stdout, graph, tensors)
     assert not failures, "\n".join(failures)
+
+
+@pytest.mark.gvsoc
+def test_l1_buffer_allocation_fails_loudly(smallest_model, tmp_path):
+    """
+    Generated for all of the 64 KiB L1 (L1_capacity 65536), the tile buffer and the cluster stacks exceed the L1 the
+    runtime has free: the app stops with an error instead of running every layer on a NULL L1 buffer.
+    """
+    platform = {**PLATFORMS[0], "L1_capacity": 65536}
+    generate(smallest_model, platform, tmp_path)
+    with pytest.raises(RuntimeError, match="could not allocate its [0-9]+-byte L1 tile buffer"):
+        run_gvsoc(str(tmp_path / "app"), platform["num_cores"])
 
 
 @pytest.mark.gvsoc
@@ -614,6 +829,84 @@ def test_experiment_script(smallest_model, tmp_path):
                                   "L2_mem", "L1_tiling", "L2_tiling"]
         assert len(measured) > 0 and (measured["num_cycles"] > 0).all()
         assert (measured["num_cores"] == PLATFORMS[p - 1]["num_cores"]).all()
+        generation = json.loads((tmp_path / "out" / "apps" / f"{name}_p{p}" / "generation.json").read_text())
+        assert generation["characterization"] == "gvsoc"        # what scripts/estimate.py estimates it with
+    timing = pd.read_csv(tmp_path / "out" / "timing.csv")
+    assert list(timing) == ["model", "platform", "generation_s", "estimate_s", "measurement_s", "hardware"]
+    assert len(timing) == 2 and timing["measurement_s"].notna().all()
+    # scripts/estimate.py estimates the kept configurations again, with the characterization they were estimated with
+    estimated = {p: (tmp_path / "out" / f"STEP2_{name}_platform {p}_latency.csv").read_text() for p in (1, 3)}
+    script = os.path.join(os.path.dirname(script), "estimate.py")
+    subprocess.run([sys.executable, script, "--campaign", "out", "--models-dir", os.path.dirname(smallest_model)],
+                   check=True, cwd=tmp_path)
+    for p in (1, 3):
+        assert (tmp_path / "out" / f"STEP2_{name}_platform {p}_latency.csv").read_text() == estimated[p]
+
+
+def _experiment():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+    return import_module("experiment")
+
+
+@pytest.mark.parametrize("error, falls_back", [
+    (NotSchedulable("not schedulable in 256000 B of L2"), True),
+    (RuntimeError("GVSoC: build/run failed. region `L2' overflowed by 1024 bytes"), True),
+    (RuntimeError("GVSoC: build/run failed. internal compiler error: Segmentation fault"), False),
+])
+def test_auto_falls_back_only_when_too_big(error, falls_back, monkeypatch):
+    """--hardware auto measures on PULP_gvsoc (L3) only a model that does not fit the L2, not one whose build failed"""
+    experiment = _experiment()
+    targets = []
+
+    def step2(model_path, platform, args):
+        targets.append(args.hardware)
+        if args.hardware == "PULP_L2":
+            raise error
+        return "generated"
+
+    monkeypatch.setattr(experiment, "step2", step2)
+    args = SimpleNamespace(requested_hardware="auto", run_on="gvsoc")
+    if falls_back:
+        assert experiment.generate_on("model.onnx", PLATFORMS[0], args) == "generated"
+        assert targets == ["PULP_L2", "PULP_gvsoc"]
+    else:
+        with pytest.raises(RuntimeError, match="internal compiler error"):
+            experiment.generate_on("model.onnx", PLATFORMS[0], args)
+        assert targets == ["PULP_L2"]
+
+
+@pytest.mark.parametrize("run_on", ["gvsoc", "none"])
+def test_experiment_leaves_no_stale_results(run_on, tmp_path, monkeypatch):
+    """
+    A configuration whose measurement fails leaves no STEP3, not the previous run's next to the new STEP2 (the plots
+    pick a campaign by its STEP3 files and read its STEP2); without a measurement (--run-on none) the previous STEP3
+    stays and only the STEP2 is replaced; timing.csv keeps its six columns, measurement_s empty without one.
+    """
+    experiment = _experiment()
+    out = tmp_path / "out"
+    out.mkdir()
+    step2_path, step3_path = out / "STEP2_m_platform 1_latency.csv", out / "STEP3_paltform 1_m.csv"
+    step2_path.write_text("stale estimate")
+    step3_path.write_text("stale measurement")
+
+    def step4(*args):
+        raise RuntimeError("GVSoC: no result after 360 s, the app hangs")
+
+    monkeypatch.setattr(experiment, "step1", lambda *args: None)
+    monkeypatch.setattr(experiment, "generate_on", lambda *args: (None, None, None))
+    monkeypatch.setattr(experiment, "step3", lambda name, p, hw, platform, args, path: open(path, "w").write("new"))
+    monkeypatch.setattr(experiment, "step4", step4)
+    monkeypatch.setattr(sys, "argv", ["experiment.py", "--model", "m", "--models-dir", str(tmp_path),
+                                      "--output", str(out), "--run-on", run_on])
+    with pytest.raises(SystemExit) as exit_code:
+        experiment.main()
+    assert step2_path.read_text() == "new"
+    if run_on == "none":
+        assert exit_code.value.code == 0 and step3_path.read_text() == "stale measurement"
+        timing = pd.read_csv(out / "timing.csv")
+        assert list(timing) == experiment.TIMING_COLUMNS and timing["measurement_s"].isna().all()
+    else:
+        assert exit_code.value.code == 1 and not step3_path.exists() and not (out / "timing.csv").exists()
 
 
 @pytest.mark.board

@@ -82,7 +82,14 @@ void ${prefix}execute_layer_fork(void *args)
 {
   layer_args_t *layer_args = (layer_args_t *)args;
   if (pi_core_id() == 0) 
+  {
     layer_args->L1_buffer = pmsis_l1_malloc(${l1_buffer});
+    if (layer_args->L1_buffer == NULL)
+    {
+      printf("ERROR: DORY could not allocate its %d-byte L1 tile buffer\n", ${l1_buffer});
+      pmsis_exit(-1);
+    }
+  }
 
   switch (layer_args->layer_id)
   {

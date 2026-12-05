@@ -138,34 +138,6 @@ def _upstream_signed(model: ModelWrapper, tensor_name: str) -> bool:
     return node is None or _int_attribute(node, "signed", 1) == 1
 
 
-def find_downstream_quant(
-    model: ModelWrapper,
-    tensor_name: str,
-    max_hops: int = MAX_QUANT_HOPS,
-) -> Optional[str]:
-    """Return the bitwidth initializer of the closest downstream quantizer."""
-    current_tensor = tensor_name
-    visited = set()
-
-    for _ in range(max_hops):
-        if current_tensor in visited:
-            return None
-        visited.add(current_tensor)
-
-        node = model.find_consumer(current_tensor)
-        if node is None:
-            return None
-
-        if node.op_type in QUANT_OPS and len(node.input) > 3:
-            return node.input[3]
-
-        if not node.output:
-            return None
-        current_tensor = node.output[0]
-
-    return None
-
-
 MAC_OPS = {"Conv", "Gemm", "MatMul", "Matmul"}
 
 
@@ -193,11 +165,6 @@ def _upstream_bitwidth(model: ModelWrapper, tensor_name: str, default: int = DEF
     return _initializer_scalar(model, initializer_name)
 
 
-def _downstream_bitwidth(model: ModelWrapper, tensor_name: str, default: int = DEFAULT_BITWIDTH) -> int:
-    initializer_name = find_downstream_quant(model, tensor_name)
-    if initializer_name is None:
-        return int(default)
-    return _initializer_scalar(model, initializer_name)
 
 
 def _bias_bytes(model: ModelWrapper, node: NodeProto) -> int:
@@ -229,14 +196,9 @@ def profile_convolution(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
     input_bitwidth = _upstream_bitwidth(model, node.input[0])
     weight_bitwidth = _upstream_bitwidth(model, node.input[1])
     output_bitwidth = DEFAULT_ACC_BITWIDTH
-    padding = _ints_attribute(node, "pads")
-    stride = _ints_attribute(node, "strides")
-    _, C_in, H_in, W_in = input_shape
+    C_in = input_shape[1]
     C_out, C_in_group, K_h, K_w = weight_shape          # C_in_group = C_in / groups (1: depthwise)
-    p_t, p_b, p_l, p_r = padding
-    s1, s2 = stride
-    H_out = (H_in + p_t + p_b - K_h) // s1 + 1
-    W_out = (W_in + p_l + p_r - K_w) // s2 + 1
+    _, _, H_out, W_out = output_shape                   # whatever the pads, strides and dilations
 
     total_mem = (
         _tensor_bytes(input_shape, input_bitwidth) 
@@ -315,22 +277,15 @@ def profile_relu(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
     return ProfileMetrics(0, int(memory_bytes), int(bops))
 
 
-def profile_quant(model: ModelWrapper, node: NodeProto) -> ProfileMetrics:
+def profile_quant(model: ModelWrapper, node: NodeProto) -> Optional[ProfileMetrics]:
     if model.find_producer(node.input[0]) is None:
-        raise ValueError()
-    
+        return None             # a Quant of an initializer (weights, bias) or of the network input: no operation
+
     input_shape = _static_shape(model, node.input[0])
     output_shape = _static_shape(model, node.output[0])
 
     input_bitwidth = _edge_bitwidth(model, node.input[0])     # L_acc after a conv (Eqs. 7, 8, 10)
-    if len(node.input) > 3:
-        output_bitwidth = _initializer_scalar(model, node.input[3])
-    else:
-        output_bitwidth = _downstream_bitwidth(
-            model,
-            node.output[0],
-            default=input_bitwidth,
-        )
+    output_bitwidth = _initializer_scalar(model, node.input[3])     # Quant and Trunc have it in input 3
 
     scale_count = _initializer_size(model, node.input[1]) if len(node.input) > 1 else 1
     scale_count = max(scale_count, 1)
@@ -440,10 +395,7 @@ def profile_node(model: ModelWrapper,node: NodeProto) -> Optional[ProfileMetrics
     if node.op_type in {"Gemm", "MatMul", "Matmul"}:
         return profile_gemm(model, node)
     if node.op_type in QUANT_OPS:
-        try:
-            return profile_quant(model, node)
-        except:
-            return None
+        return profile_quant(model, node)
     if node.op_type == "Relu":
         return profile_relu(model, node)
     if node.op_type in {"GlobalAveragePool", "AveragePool"}:
@@ -493,14 +445,7 @@ class ImplementationAwareTrace(BaseTrasformation):
             )
 
             for node in model.graph.node:
-                try:
-                    metrics = profile_node(model, node)
-                except (IndexError, TypeError, ValueError) as error:
-                    if self.verbose:
-                        node_name = node.name or node.op_type
-                        print(f"Skipping '{node_name}': {error}")
-                    continue
-
+                metrics = profile_node(model, node)
                 if metrics is None:
                     continue
 

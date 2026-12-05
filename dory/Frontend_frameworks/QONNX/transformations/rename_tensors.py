@@ -42,8 +42,7 @@ class RenameTensorsSequentially(BaseTrasformation):
         predecessors = {idx: set() for idx in range(n)}
         successors = {idx: set() for idx in range(n)}
         for idx, node in enumerate(nodes):
-            for i in range(min(2, len(node.input))):  # HACK to save bias tag
-                in_name = node.input[i]
+            for in_name in node.input:          # every input a node produces, e.g. a 3-input Concat's third
                 if in_name in producer_of:
                     p = producer_of[in_name]
                     predecessors[idx].add(p)
@@ -113,8 +112,9 @@ class RenameTensorsSequentially(BaseTrasformation):
         rename_map = {}
         counter = 0
         for node in graph.node:
-            for i in range(min(2, len(node.input))):  # HACK to save bias tag
-                in_name = node.input[i]
+            for i, in_name in enumerate(node.input):
+                if i >= 2 and in_name not in producer_of:   # initializers past the 2nd input keep the bias tag
+                    continue
                 if in_name not in rename_map:
                     rename_map[in_name] = str(counter)
                     counter += 1

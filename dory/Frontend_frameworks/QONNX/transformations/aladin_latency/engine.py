@@ -18,7 +18,6 @@ from .descriptors import (
     KernelComputeSpec,
     LinearKernelSpec,
     NodeExecutionSpec,
-    PartitionMode,
     PoolKernelSpec,
 )
 from .dma import estimate_dma_transfer, link_name
@@ -51,7 +50,6 @@ def _estimate_kernel(
     execution: ExecutionConfig,
     cost: KernelCostModel,
     peak_key: str,
-    partition_mode: PartitionMode,
     validate_graph_macs: bool,
     warnings: List[str],
 ) -> Dict[str, Any]:
@@ -128,7 +126,6 @@ def _estimate_kernel(
             execution,
             cost,
             peak_key,
-            partition_mode,
         )
 
         if is_lut:
@@ -225,7 +222,6 @@ def _estimate_tiled_compute(
     cost: KernelCostModel,
     tiling: TilingModelConfig,
     peak_key: str,
-    partition_mode: PartitionMode,
     warnings: List[str],
 ) -> Dict[str, Any]:
     if not plan.enabled:
@@ -267,7 +263,6 @@ def _estimate_tiled_compute(
             execution=execution,
             cost=cost,
             peak_key=peak_key,
-            partition_mode=partition_mode,
             validate_graph_macs=False,
             warnings=warnings,
         )
@@ -432,7 +427,6 @@ def process(
     control_cost: Union[ControlCostModel, None] = None,
     tiling: Union[TilingModelConfig, None] = None,
     peak_key: str = '8bits',
-    partition_mode: PartitionMode = 'implementation_exact',
 ) -> List[Dict[str, Any]]:
     """Estimate every graph node (paper Eq. 14: compute + DMA + control), including DORY L1 tile execution."""
 
@@ -522,7 +516,6 @@ def process(
             execution=execution,
             cost=cost,
             peak_key=peak_key,
-            partition_mode=partition_mode,
             validate_graph_macs=True,
             warnings=warnings,
         )
@@ -536,7 +529,6 @@ def process(
             cost=cost,
             tiling=tile_config,
             peak_key=peak_key,
-            partition_mode=partition_mode,
             warnings=warnings,
         )
 

@@ -93,8 +93,8 @@ def calibration_family(node: Any, result: Optional[Mapping[str, Any]] = None) ->
     if str(getattr(node, "implementation", "") or "").lower() == "lut":
         return "lut_" + family
     kernel = str(((result or {}).get("automatic_metadata") or {}).get("kernel_name") or "")
-    if family == "pooling" and re.fullmatch(r"pulp_nn_maxpool_[ui]\d+_[ui]\d+", kernel):
-        return "requant_pooling"            # another kernel (DORY's RequantPooling: max pool and requantization)
+    if family == "pooling" and re.fullmatch(r"pulp_nn_(max|avg)pool_[ui]\d+_[ui]\d+", kernel):
+        return "requant_pooling"            # another kernel (RequantPooling, and average pools: same structure)
     return family
 
 

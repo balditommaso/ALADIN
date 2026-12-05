@@ -2,7 +2,8 @@ from dataclasses import dataclass
 from typing import Any
 import numpy as np
 from ortools.constraint_solver import pywrapcp
-from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import PULPTilerCommon
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import (L1_LAYOUT_GAPS, LUT_MARGIN, PULPTilerCommon,
+                                                                   depthwise_im2col_bytes)
 from dory.Parsers.HW_node import lut_bytes
 
 
@@ -147,6 +148,10 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
                 # The network template saves these tensors from L2 to external RAM.
                 solver.Add(tile_h_out == out_dim[0])
             zero = solver.IntVar(0, 0, "zero")
+            # the L3 template runs equal tiles, int(full / tile) of them (n_tile_W, n_tile_y): the output channels and
+            # rows of a tile must divide the layer's, or the last ones are never computed
+            solver.Add((out_ch - zero) % tile_n_out == 0)
+            solver.Add((out_dim[0] - zero) % tile_h_out == 0)
 
             if not input_l3:
                 tile_h_in = solver.IntVar(inp_dim[0], inp_dim[0], "tile_h_in")
@@ -329,7 +334,7 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             tile_w_out=variables["w_out"],
             double_buffering=db,
             bias_bytes=self.HW_node.tiling_dimensions["L2"]["bias_memory"],
-            fixed_overhead=40,
+            fixed_overhead=L1_LAYOUT_GAPS,
         )
         solver.Add(symbolic_memory.total <= l1_memory)
         
@@ -359,7 +364,7 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             tile=tile,
             double_buffering=db,
             bias_bytes=self.HW_node.tiling_dimensions["L2"]["bias_memory"],
-            fixed_overhead=40,
+            fixed_overhead=L1_LAYOUT_GAPS,
         )
         if concrete_memory.total > l1_memory:
             raise RuntimeError(
@@ -386,7 +391,7 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
         tile_w_out: pywrapcp.Solver.IntVar,
         double_buffering: int,
         bias_bytes: int,
-        fixed_overhead: int = 40,
+        fixed_overhead: int = L1_LAYOUT_GAPS,
     ) -> SymbolicMemory:
         """
         Build OR-Tools expressions for all L1 memory components.
@@ -428,12 +433,9 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             weight_bytes = double_buffering * (
                 tile_n_in * int(np.prod(ks)) * self.HW_node.weight_bits
             ) // 8
-            # pulp-nn depthwise im2col per core: dim_kernel_x * (dim_in_y + pad_t + pad_b) + dim_kernel_x,
-            # i.e. kernel width and input tile HEIGHT (not channels)
-            im2col_bytes = (
-                cores
-                * (ks[1] * (tile_h_in + pads[0] + pads[2]) + ks[1])
-                * precision_parallelism
+            # kernel width and input tile HEIGHT (not channels)
+            im2col_bytes = depthwise_im2col_bytes(
+                cores, ks[1], tile_h_in, pads[0], pads[2], pads[1], precision_parallelism
             )
             unpacked_weight_bytes = 0
             if self.HW_node.weight_bits != 8:
@@ -604,10 +606,8 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
                 * self.HW_node.weight_bits
                 // 8
             )
-            im2col_l1 = (
-                cores
-                * (ks[1] * (tile_h_in + pads[0] + pads[2]) + ks[1])   # kernel width x input tile height
-                * precision_parallelism
+            im2col_l1 = depthwise_im2col_bytes(
+                cores, ks[1], tile_h_in, pads[0], pads[2], pads[1], precision_parallelism
             )
             unpacked_weights_l1 = 0
             if self.HW_node.weight_bits != 8:
@@ -882,10 +882,8 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             im2col = 2 * cores * int(np.prod(ks)) * in_ch
             unpacked_weights = 0
         else:
-            im2col = (
-                cores
-                * (ks[0] * (inp_dim[0] + pads[0] + pads[2]) + ks[0])
-                * precision_parallelism
+            im2col = depthwise_im2col_bytes(
+                cores, ks[1], inp_dim[0], pads[0], pads[2], pads[1], precision_parallelism
             )
             unpacked_weights = 8 * int(np.prod(ks)) * precision_parallelism
             if self.HW_node.weight_bits == 8:
@@ -903,18 +901,10 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             im2col=int(im2col),
             lut=self._lut_bytes(),
             unpacked_weights=int(unpacked_weights),
-            fixed_overhead=0,
+            fixed_overhead=L1_LAYOUT_GAPS,
         )
 
 
-    def _available_l2_memory(self) -> int:
-        """Return L2 bytes available after reserving generated code space."""
-        return (
-            self.HW_node.HW_description["memory"]["L2"]["dimension"]
-            - self.code_reserved_space
-        )
-        
-        
     def _full_layer_l2_bytes(self) -> int:
         """Return the already-computed full-layer L2 footprint."""
 
@@ -979,7 +969,7 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
         tile: TileShape,
         double_buffering: int,
         bias_bytes: int,
-        fixed_overhead: int = 40
+        fixed_overhead: int = L1_LAYOUT_GAPS
     ) -> MemoryBreakdown:
         """
         Evaluate L1 memory for one *known* tile using Python integers.
@@ -1006,8 +996,8 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             * self.HW_node.output_activation_bits
         )
         
-        input_bytes = double_buffering * self._bits_to_bytes(input_bits)
-        output_bytes = double_buffering * self._bits_to_bytes(output_bits)
+        input_bytes = double_buffering * self._bytes_for_bits(input_bits)
+        output_bytes = double_buffering * self._bytes_for_bits(output_bits)
         
         if group == 1:
             weight_bits = (
@@ -1016,7 +1006,7 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
                 * int(np.prod(ks))
                 * self.HW_node.weight_bits
             )
-            weight_bytes = double_buffering * self._bits_to_bytes(weight_bits)
+            weight_bytes = double_buffering * self._bytes_for_bits(weight_bits)
 
             # INHERITED ASSUMPTION: im2col is byte-addressed independently of
             # activation precision in the symbolic solver path.
@@ -1026,11 +1016,9 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             weight_bits = (
                 tile.n_in * int(np.prod(ks)) * self.HW_node.weight_bits
             )
-            weight_bytes = double_buffering * self._bits_to_bytes(weight_bits)
-            im2col_bytes = (
-                cores
-                * (ks[0] * (tile.n_in + pads[0] + pads[2]) + ks[0])
-                * precision_parallelism
+            weight_bytes = double_buffering * self._bytes_for_bits(weight_bits)
+            im2col_bytes = depthwise_im2col_bytes(
+                cores, ks[1], tile.h_in, pads[0], pads[2], pads[1], precision_parallelism
             )
             unpacked_weight_bytes = 0
             if self.HW_node.weight_bits != 8:
@@ -1057,7 +1045,7 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             )
             constants_bytes = (
                 int(double_buffering)
-                * self._bits_to_bytes(constants_bits)
+                * self._bytes_for_bits(constants_bits)
             )
 
         return MemoryBreakdown(
@@ -1184,12 +1172,12 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
         
          
     def _lut_bytes(self) -> int:
-        """Return storage in bytes for the magnitude-only LUT."""
+        """Return storage in bytes for the magnitude-only LUT, with the margin the writer leaves around it."""
 
         if self.HW_node.implementation != "lut":
             return 0
         return lut_bytes(self.HW_node.input_activation_bits, self.HW_node.weight_bits,
-                         self.HW_node.input_activation_type == "int")
+                         self.HW_node.input_activation_type == "int") + LUT_MARGIN
     
     
     def _precision_parallelism(self) -> int:
@@ -1201,33 +1189,6 @@ class Tiler_Conv2D_PULP(PULPTilerCommon):
             self.HW_node.weight_bits,
         )
         return int(8 / minimum_bits)
-    
-    
-    @staticmethod
-    def _output_dimension(
-        input_dimension: int,
-        kernel_dimension: int,
-        stride: int,
-        pad_before: int,
-        pad_after: int,
-    ) -> int:
-        """Compute a full-tensor output dimension with integer convolution geometry."""
-
-        return (
-            input_dimension
-            - (kernel_dimension - 1)
-            + pad_before
-            + pad_after
-            + stride
-            - 1
-        ) // stride
-
-    
-    
-    @staticmethod
-    def _bits_to_bytes(bit_count: int):
-        """Return the number of bytes required to store bit_count bits."""
-        return (bit_count + 7) // 8    
     
     
     def _memory_failure_report(

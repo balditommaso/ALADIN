@@ -7,13 +7,18 @@ from ..config import ExecutionConfig, KernelCostModel
 from ..descriptors import LinearKernelSpec
 
 
-def _linear_partition_ranges(output_neurons: int, num_cores: int) -> List[Tuple[int, int]]:
+def _linear_partition_ranges(output_neurons: int, num_cores: int, output_bits: int = 8) -> List[Tuple[int, int]]:
+    """the neurons of each core in pulp_nn_linear_*: chunks of ceil(neurons / cores), in whole output bytes with
+    sub-byte outputs (chunk += chunk & 1 at 4 bits, (chunk + 3) & ~3 at 2 bits: two cores never write one byte)"""
     if output_neurons <= 0:
         return [(0, 0)] * num_cores
     log2_cores = int(log2(num_cores)) if num_cores > 1 else 0
     chunk = (output_neurons >> log2_cores) + int(
         (output_neurons & (num_cores - 1)) != 0
     )
+    if output_bits < 8:
+        per_byte = 8 // output_bits
+        chunk = -(-chunk // per_byte) * per_byte
     ranges: List[Tuple[int, int]] = []
     for core_id in range(num_cores):
         start = min(chunk * core_id, output_neurons)
@@ -40,7 +45,7 @@ def estimate_linear_compute(
     cost: KernelCostModel,
     peak_key: str,
 ) -> Dict[str, Any]:
-    ranges = _linear_partition_ranges(kernel.output_neurons, execution.num_cores)
+    ranges = _linear_partition_ranges(kernel.output_neurons, execution.num_cores, kernel.output_bits)
     active_cores = sum(stop > start for start, stop in ranges)
     cluster_peak = float(hw_spec['peak MAC/cycle'][peak_key])
     reference_cores = int(hw_spec.get('compute_model', {}).get('reference_cores', 8))

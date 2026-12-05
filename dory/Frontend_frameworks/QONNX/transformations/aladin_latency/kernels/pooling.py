@@ -10,7 +10,8 @@ from ..descriptors import PoolKernelSpec
 
 
 def _pool_partition_counts(work_items: int, num_cores: int) -> List[int]:
-    """Mirror the max-pool kernel's row partition, including its mask quirk."""
+    """The rows of each core in pulp_nn_add_* and the two-pass max pool: chunks over the n_cores = min(cores, rows)
+    active cores, the remainder tested against NUM_CORES - 1 (the kernels' quirk: 4 rows on 8 cores go to 2 cores)."""
     if work_items <= 0:
         return [0] * num_cores
     n_cores = min(num_cores, work_items)
@@ -114,7 +115,8 @@ def estimate_pool_compute(
     execution: ExecutionConfig,
     cost: KernelCostModel,
 ) -> Dict[str, Any]:
-    if re.fullmatch(r'pulp_nn_maxpool_[ui]\d+_[ui]\d+', kernel.name or ''):
+    # pulp_nn_avgpool_<in>_<out> splits the rows and loops over the windows as the requantizing max pool does
+    if re.fullmatch(r'pulp_nn_(max|avg)pool_[ui]\d+_[ui]\d+', kernel.name or ''):
         return _requant_maxpool(kernel, execution, cost)
     horizontal_counts = _pool_partition_counts(kernel.input_height, execution.num_cores)
     vertical_counts = _pool_partition_counts(kernel.output_height, execution.num_cores)

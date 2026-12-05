@@ -66,13 +66,7 @@ class C_Parser_PULP(Parser_HW_to_C):
             num_cores
         )
         
-        try:
-            db = HW_description['double_buffering']
-        except KeyError:
-            print("C_Parser_PULP: Key 'double_buffering' not found in HW_description.json - setting to 2")
-
-            db = 2
-        self.double_buffering = db
+        self.double_buffering = 2       # as HW_Parser: the templates always alternate two buffer halves
 
 
     def l1_buffer_size(self) -> int:

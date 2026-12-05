@@ -6,13 +6,12 @@ from math import ceil
 from typing import Literal, Mapping, Tuple, Union
 
 DMADirection = Literal['L2_TO_L1', 'L1_TO_L2', 'L3_TO_L2', 'L2_TO_L3']
-PartitionMode = Literal['implementation_exact', 'ideal_balanced']
-PartitionStrategy = Literal[
-    'pulp_nn_spatial',
-    'pulp_nn_depthwise_channels',
-    'balanced_output_pixels',
-    'single_core',
-]
+
+
+def is_depthwise_conv(groups: int, input_channels: int, output_channels: int) -> bool:
+    """a conv DORY runs on pulp_nn_depthwise_*: grouped (flag_DW = group > 1, Layer2D_template_writer), one input
+    channel per group; with 1 group a conv is a standard one, also with 1 input channel"""
+    return groups > 1 and groups == input_channels and output_channels % input_channels == 0
 
 
 class DMAKind(str, Enum):
@@ -28,7 +27,6 @@ class NodeSourceMetadata:
     source_path: Union[str, None] = None
     kernel_name: Union[str, None] = None
     total_tiles: Union[int, None] = None
-    l1_offsets: Mapping[str, int] = field(default_factory=dict)
     team_barriers_outside_kernel: Union[int, None] = None
     control_events: Mapping[str, int] = field(default_factory=dict)
 
@@ -69,22 +67,6 @@ class DMATransferSpec:
 
 
 @dataclass(frozen=True)
-class L1RegionSpec:
-    """L1 layout information extracted from generated layer code."""
-    name: str
-    base_offset: int
-    size_bytes: int
-    per_core_stride_bytes: int = 0
-
-    def __post_init__(self) -> None:
-        if self.base_offset < 0 or self.size_bytes < 0:
-            raise ValueError('L1 region offsets and sizes cannot be negative')
-        if self.per_core_stride_bytes < 0:
-            raise ValueError('per_core_stride_bytes cannot be negative')
-
-
-
-@dataclass(frozen=True)
 class KernelComputeSpec:
     name: str
     input_height: int
@@ -110,9 +92,7 @@ class KernelComputeSpec:
     flag_relu: bool = True
     flag_batch_norm: bool = False
     has_bias: bool = True
-    partition_strategy: PartitionStrategy = 'pulp_nn_spatial'
     output_pixels_per_matmul: int = 2
-    peak_mac_per_cycle_per_core: Union[float, None] = None
     weight_zero_fraction: float = 0.0                       # zero weights: a LUT lookup skips them
     input_zero_fraction: float = 0.0                        # zero inputs on the reference sample: likewise
 
@@ -141,10 +121,7 @@ class KernelComputeSpec:
     def is_depthwise(self) -> bool:
         return (
             self.kernel_kind == 'depthwise'
-            or (
-                self.groups == self.input_channels
-                and self.output_channels % self.input_channels == 0
-            )
+            or is_depthwise_conv(self.groups, self.input_channels, self.output_channels)
         )
 
     @property
@@ -261,7 +238,7 @@ class AddKernelSpec:
 class NodeExecutionSpec:
     dma_transfers: Tuple[DMATransferSpec, ...]
     compute_kernel: Union[ComputeKernelSpec, None] = None
-    l1_regions: Mapping[str, L1RegionSpec] = field(default_factory=dict)
+    bias_bytes: int = 0             # the layer's bias in L1, scaled to each output-channel tile (tiling.py)
     total_tiles: int = 1
     team_barriers_outside_kernel: int = 0
     team_barriers_inside_kernel: int = 0

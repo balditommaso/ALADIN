@@ -1,5 +1,6 @@
 
 import os
+import shutil
 import onnx
 import json
 from google.protobuf.json_format import MessageToJson
@@ -8,9 +9,9 @@ from google.protobuf.json_format import Parse
 class Printer():
     def __init__(self, folder):
         self.folder = folder
-        os.system('rm -rf {}'.format(self.folder))
-        os.system('mkdir -p {}'.format(os.path.join(self.folder,"json_files")))
-        os.system('mkdir -p {}'.format(os.path.join(self.folder,"onnx_files")))
+        shutil.rmtree(self.folder, ignore_errors=True)
+        os.makedirs(os.path.join(self.folder, "json_files"))
+        os.makedirs(os.path.join(self.folder, "onnx_files"))
 
 
     def print_onnx(self, name_file, graph):

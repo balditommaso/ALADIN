@@ -4,7 +4,7 @@ from math import ceil
 from typing import Any, Dict, List, Mapping
 
 from ..config import ExecutionConfig, KernelCostModel
-from ..descriptors import CoreWork, KernelComputeSpec, PartitionMode
+from ..descriptors import CoreWork, KernelComputeSpec
 from ..hardware import get_peak_mac_per_cycle_per_core
 from ..utils import floor_log2
 from .depthwise import estimate_depthwise_compute
@@ -41,50 +41,6 @@ def partition_pulp_nn_spatial(kernel: KernelComputeSpec, num_cores: int) -> List
         pixels = max(0, y_stop - y_start) * max(0, x_stop - x_start)
         result.append(CoreWork(core_id=core_id, output_y_start=y_start, output_y_stop=y_stop, output_x_start=x_start, output_x_stop=x_stop, output_pixels=pixels, macs=pixels * kernel.macs_per_output_pixel))
     return result
-
-
-def partition_balanced_output_pixels(kernel: KernelComputeSpec, num_cores: int) -> List[CoreWork]:
-    base = kernel.output_pixels // num_cores
-    remainder = kernel.output_pixels % num_cores
-    result: List[CoreWork] = []
-    cursor = 0
-    for core_id in range(num_cores):
-        pixels = base + int(core_id < remainder)
-        result.append(
-            CoreWork(
-                core_id=core_id, 
-                output_y_start=0, 
-                output_y_stop=0, 
-                output_x_start=cursor, 
-                output_x_stop=cursor + pixels, 
-                output_pixels=pixels, 
-                macs=pixels * kernel.macs_per_output_pixel
-            )
-        )
-        cursor += pixels
-    return result
-
-
-def partition_kernel_work(kernel: KernelComputeSpec, num_cores: int, mode: PartitionMode) -> List[CoreWork]:
-    if mode == 'ideal_balanced':
-        return partition_balanced_output_pixels(kernel, num_cores)
-    if kernel.partition_strategy == 'pulp_nn_spatial':
-        return partition_pulp_nn_spatial(kernel, num_cores)
-    if kernel.partition_strategy == 'balanced_output_pixels':
-        return partition_balanced_output_pixels(kernel, num_cores)
-    if kernel.partition_strategy == 'single_core':
-        return [
-            CoreWork(
-                core_id=core_id, 
-                output_y_start=0, 
-                output_y_stop=kernel.output_height, 
-                output_x_start=0, 
-                output_x_stop=kernel.output_width, 
-                output_pixels=kernel.output_pixels if core_id == 0 else 0, 
-                macs=kernel.total_macs if core_id == 0 else 0
-            ) for core_id in range(num_cores)
-        ]
-    raise ValueError(f'unsupported partition strategy: {kernel.partition_strategy}')
 
 
 def leftover_pixels(work: CoreWork) -> int:
@@ -159,7 +115,6 @@ def estimate_compute(
     execution: ExecutionConfig,
     cost: KernelCostModel,
     peak_key: str,
-    partition_mode: PartitionMode,
 ) -> Dict[str, Any]:
     if kernel.is_depthwise:
         return estimate_depthwise_compute(kernel, hw_spec, execution, cost, peak_key)
@@ -169,7 +124,7 @@ def estimate_compute(
     lut = is_lut(kernel)
     peak_per_core = get_peak_mac_per_cycle_per_core(hw_spec, peak_key, kernel)
     core_results = []
-    for item in partition_kernel_work(kernel, execution.num_cores, partition_mode):
+    for item in partition_pulp_nn_spatial(kernel, execution.num_cores):
         work = conv_work_for_core(kernel, item) if item.active else {}
         core_results.append({
             "core_id": item.core_id,
@@ -191,7 +146,6 @@ def estimate_compute(
         "requested_cores": execution.num_cores,
         "active_cores": sum(item["active"] for item in core_results),
         "peak_mac_per_cycle_per_core": peak_per_core,
-        "partition_mode": partition_mode,
         "mac_lower_bound_cycles": max(item["mac_lower_bound_cycles"] for item in core_results),
         "lut_lookup_operations": kernel.total_macs if lut else 0,
         "cycles": critical["cycles"],

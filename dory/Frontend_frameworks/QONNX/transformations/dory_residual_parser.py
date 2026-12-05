@@ -95,6 +95,10 @@ def merge_add_quant(mw: ModelWrapper, node: NodeProto) -> None:
     )
 
     out_signed = get_by_name(quant_node.attribute, "signed").i
+    if get_by_name(quant_node.attribute, "narrow").i:
+        raise NotImplementedError(
+            f"{node.name}: narrow-range Quant after an Add, the kernel clips to the full range of the output type"
+        )
     if relu_removed and out_signed:
         raise NotImplementedError(
             f"{node.name}: Add -> Relu -> signed Quant is not supported, the ReLU would be lost"

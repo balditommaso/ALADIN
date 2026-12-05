@@ -4,7 +4,7 @@ import numpy as np
 from typing import Any
 from dataclasses import dataclass
 from ortools.constraint_solver import pywrapcp
-from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import PULPTilerCommon
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import L1_LAYOUT_GAPS, PULPTilerCommon
 
 
 
@@ -327,6 +327,7 @@ class Tiler_Add_PULP(PULPTilerCommon):
             + input_2_bytes
             + output_bytes
             + constants_bytes
+            + L1_LAYOUT_GAPS
         )
 
         return SymbolicAddMemory(
@@ -334,7 +335,7 @@ class Tiler_Add_PULP(PULPTilerCommon):
             input_2=input_2_bytes,
             output=output_bytes,
             constants=constants_bytes,
-            fixed_overhead=0,
+            fixed_overhead=L1_LAYOUT_GAPS,
             total=total,
         )
 
@@ -367,7 +368,7 @@ class Tiler_Add_PULP(PULPTilerCommon):
             input_2=input_2_bytes,
             output=output_bytes,
             constants=constants_bytes,
-            fixed_overhead=0,
+            fixed_overhead=L1_LAYOUT_GAPS,
         )
 
     @staticmethod

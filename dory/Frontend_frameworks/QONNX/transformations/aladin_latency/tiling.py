@@ -72,24 +72,25 @@ class TileLoopCounts:
     def repetitions_for_role(self, role: str) -> int:
         """Approximate transfer repetitions from the dimensional loop nest.
 
-        The policy assumes input activation reuse across output-channel tiles
-        and weight reuse across spatial tiles.  It avoids the previous error
-        of repeating every tensor ``total_tiles`` times.
+        Each role is reloaded when its tile changes in layer_L2_c_conv_template's
+        loop nest (nof, h, w, nif), not repeated ``total_tiles`` times.
         """
 
         role = str(role)
         if role in ("input", "second_input"):
-            channel_tiles = (
-                self.output_channels
-                if self.channels_coupled
-                else self.input_channels
-            )
-            return max(1, self.spatial_tiles * channel_tiles)
-        if role == "weights":
-            reduction_tiles = 1 if self.channels_coupled else self.input_channels
-            return max(1, self.output_channels * reduction_tiles)
-        if role in ("bias", "constants"):
+            if self.channels_coupled:
+                return max(1, self.spatial_tiles * self.output_channels)
+            # the conv template (loop nest nof, h, w, nif) loads the input tile at every step, also when only the
+            # output channels change; an input in one tile is loaded once, before the loop
+            return self.kernel_calls if self.spatial_tiles * self.input_channels > 1 else 1
+        if role in ("weights", "constants"):
+            # reloaded when the input (the innermost loop) or the output channels change; k and lambda with them
+            if not self.channels_coupled and self.input_channels > 1:
+                return self.kernel_calls
             return max(1, self.output_channels)
+        if role == "bias":
+            # copied whole, once, before the loop
+            return 1
         if role == "output":
             return max(1, self.output_tiles)
         return max(1, self.kernel_calls)
@@ -467,10 +468,9 @@ def _bytes_for_values(values: int, bits: int) -> int:
 
 
 def _scaled_bias_bytes(spec: NodeExecutionSpec, output_channels: int, full_output_channels: int) -> int:
-    region = spec.l1_regions.get("bias")
-    if region is None or region.size_bytes <= 0 or full_output_channels <= 0:
+    if spec.bias_bytes <= 0 or full_output_channels <= 0:
         return 0
-    return int(ceil(region.size_bytes * output_channels / float(full_output_channels)))
+    return int(ceil(spec.bias_bytes * output_channels / float(full_output_channels)))
 
 
 

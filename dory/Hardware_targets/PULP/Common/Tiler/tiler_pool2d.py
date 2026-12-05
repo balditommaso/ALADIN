@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from typing import Any
-from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import PULPTilerCommon
+from dory.Hardware_targets.PULP.Common.Tiler.tiler_common import L1_LAYOUT_GAPS, PULPTilerCommon
 from ortools.constraint_solver import pywrapcp
 
 
@@ -145,6 +145,14 @@ class Tiler_Pool2D_PULP(PULPTilerCommon):
                     - (ks[0] - 1)
                     + (strides[0] - 1)
                 )
+
+            # the L3 template runs equal tiles, h_out // rows of them (n_tile_y for the output, n_tile_x for an input from
+            # L3): the output rows of a tile must divide h_out, or the last rows are never computed
+            zero = solver.IntVar(0, 0, "zero")
+            solver.Add((out_dim[0] - zero) % tile_h_out == 0)
+            if db_input == 2:
+                produced_rows = (tile_h_in - ks[0] + strides[0]) // strides[0]
+                solver.Add((out_dim[0] - zero) % produced_rows == 0)
 
             objective_expr = self._build_l3_objective(
                 solver=solver,
@@ -389,7 +397,7 @@ class Tiler_Pool2D_PULP(PULPTilerCommon):
         full_memory = self._concrete_l1_memory(
             tile=full_tile,
             double_buffering=1,
-            fixed_overhead=0,
+            fixed_overhead=L1_LAYOUT_GAPS,
         )
 
         if full_memory.total <= l1_memory:
@@ -433,7 +441,7 @@ class Tiler_Pool2D_PULP(PULPTilerCommon):
             tile_h_out=variables["h_out"],
             tile_w_out=variables["w_out"],
             double_buffering=db,
-            fixed_overhead=20,
+            fixed_overhead=L1_LAYOUT_GAPS,
         )
         solver.Add(symbolic_memory.total <= l1_memory)
 
@@ -468,7 +476,7 @@ class Tiler_Pool2D_PULP(PULPTilerCommon):
         concrete_memory = self._concrete_l1_memory(
             tile=tile,
             double_buffering=db,
-            fixed_overhead=20,
+            fixed_overhead=L1_LAYOUT_GAPS,
         )
         if concrete_memory.total > l1_memory:
             raise RuntimeError(

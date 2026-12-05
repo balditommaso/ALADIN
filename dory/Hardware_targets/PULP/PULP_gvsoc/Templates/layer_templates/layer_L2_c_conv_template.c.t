@@ -435,31 +435,13 @@ void ${func_name}(void *args)
     asm volatile("": : :"memory");
 % endif
     // kernel call
-## pick the right function declaration
-% if flag_DW == 0 and optional_type == '8bit' and (fs1 * fs2 > 1 or stride > 1):
-    pulp_nn_conv_Ho_parallel(
-% elif flag_DW == 0 and optional_type == '8bit' and fs1 * fs2 == 1  and 'FullyConnected' not in func_name:
-    pulp_nn_pointwise_HoWo_parallel(
-% elif flag_DW == 0 and optional_type == '8bit' and y_data_size_byte == 32 and ('FullyConnected' in func_name):
-    pulp_nn_linear_out_32(
-% elif flag_DW == 0 and optional_type == '8bit' and ('FullyConnected' in func_name):
-    pulp_nn_linear(
-% elif flag_DW == 0 and optional_type == 'mixed-hw' and conv1d:
-    xpulp_nn_conv1d_${data_type_x[0]}${x_data_size_byte}_${data_type_y[0]}${y_data_size_byte}_${data_type_weights[0]}${W_data_size_byte}(
-% elif flag_DW == 0 and 'mixed' in optional_type  and ('Conv' in func_name):
-    ${"x" if 'hw' in optional_type else ""}pulp_nn_conv_${'lut_' if flag_LUT else ''}${data_type_x[0]}${x_data_size_byte}_${data_type_y[0]}${y_data_size_byte}_${data_type_weights[0]}${W_data_size_byte}(
-% elif flag_DW == 0 and 'mixed' in optional_type  and ('Gemm' in func_name or 'MatMul' in func_name or 'FullyConnected' in func_name) and y_data_size_byte == 32:
-    ${"x" if 'hw' in optional_type else ""}pulp_nn_linear_${'lut_' if flag_LUT else ''}${data_type_x[0]}${x_data_size_byte}_${data_type_y[0]}${y_data_size_byte}_${data_type_weights[0]}${W_data_size_byte}(
-% elif flag_DW == 0 and 'mixed' in optional_type  and ('Gemm' in func_name or 'MatMul' in func_name or 'FullyConnected' in func_name):
-    ${"x" if 'hw' in optional_type else ""}pulp_nn_linear_${'lut_' if flag_LUT else ''}${data_type_x[0]}${x_data_size_byte}_${data_type_y[0]}${y_data_size_byte}_${data_type_weights[0]}${W_data_size_byte}(
-% elif flag_DW == 1 and optional_type == '8bit' and fs1 == 3 and fs2 == 3 and stride==1:
-    pulp_nn_depthwise_generic(
-% elif flag_DW == 1 and optional_type == '8bit' and fs1*fs2 < 4:
-    pulp_nn_depthwise_generic_less_4_weights(
-% elif flag_DW == 1 and optional_type == '8bit':
-    pulp_nn_depthwise_generic(
-% elif flag_DW == 1 and 'mixed' in optional_type:
-    ${"x" if 'hw' in optional_type else ""}pulp_nn_depthwise_${'lut_' if flag_LUT else ''}${data_type_x[0]}${x_data_size_byte}_${data_type_y[0]}${y_data_size_byte}_${data_type_weights[0]}${W_data_size_byte}(
+## pick the right function declaration: pulp-nn-mixed's (mixed-sw, the only library C_Parser accepts)
+% if flag_DW == 0 and ('Conv' in func_name):
+    pulp_nn_conv_${'lut_' if flag_LUT else ''}${data_type_x[0]}${x_data_size_byte}_${data_type_y[0]}${y_data_size_byte}_${data_type_weights[0]}${W_data_size_byte}(
+% elif flag_DW == 0 and ('Gemm' in func_name or 'MatMul' in func_name or 'FullyConnected' in func_name):
+    pulp_nn_linear_${'lut_' if flag_LUT else ''}${data_type_x[0]}${x_data_size_byte}_${data_type_y[0]}${y_data_size_byte}_${data_type_weights[0]}${W_data_size_byte}(
+% elif flag_DW == 1:
+    pulp_nn_depthwise_${'lut_' if flag_LUT else ''}${data_type_x[0]}${x_data_size_byte}_${data_type_y[0]}${y_data_size_byte}_${data_type_weights[0]}${W_data_size_byte}(
 % endif
 ## passing the right arguments
 % if 'Gemm' in func_name or 'FullyConnected' in func_name:

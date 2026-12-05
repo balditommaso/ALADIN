@@ -43,13 +43,9 @@ class onnx_manager_PULP(Parser_DORY_to_HW):
         
         check_num_cores(num_cores)
         
-        try:
-            db = HW_description['double_buffering']
-        except KeyError:
-            print("onnx_manager_PULP: Key 'double_buffering' not found in HW_description.json - setting to 2")
-            db = 2
-
-        self.double_buffering = db
+        # not an option: the conv, pool and add templates always alternate two halves of their tile buffers (sized for
+        # one, the next tile was loaded into the output)
+        self.double_buffering = 2
         
             
         tiler = self.get_tiler()

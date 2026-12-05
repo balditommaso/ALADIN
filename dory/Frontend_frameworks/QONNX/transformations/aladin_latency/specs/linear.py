@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, List, Mapping
+from typing import Any, List
 
 from ..config import AutoSpecConfig
-from ..descriptors import DMATransferSpec, L1RegionSpec, LinearKernelSpec, NodeExecutionSpec
+from ..descriptors import DMATransferSpec, LinearKernelSpec, NodeExecutionSpec
 from ..utils import nonnegative_int
 
 
@@ -51,7 +51,6 @@ def make_linear_kernel_spec(node: Any, kernel_name: str) -> LinearKernelSpec:
 def make_linear_execution_spec(
     node: Any,
     kernel_name: str,
-    offsets: Mapping[str, int],
     config: AutoSpecConfig,
 ) -> NodeExecutionSpec:
     kernel = make_linear_kernel_spec(node, kernel_name)
@@ -75,13 +74,9 @@ def make_linear_execution_spec(
             number_of_2d_copies=1, number_of_1d_copies=1,
             length_1d_copy=sizes['output'], logical_bytes=sizes['output'],
         ))
-    regions = {
-        role: L1RegionSpec(role, int(offsets.get(role, 0)), size)
-        for role, size in sizes.items() if size > 0
-    }
     return NodeExecutionSpec(
         dma_transfers=tuple(transfers), compute_kernel=kernel,
-        l1_regions=regions,
+        bias_bytes=sizes['bias'],
         total_tiles=1, team_barriers_outside_kernel=4,
         team_barriers_inside_kernel=1,
         control_events={'dma_allocations': 1, 'dma_frees': 1, 'kernel_calls': 1},

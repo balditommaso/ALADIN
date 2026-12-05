@@ -52,6 +52,24 @@ def test_conv_macs(groups):
     assert m.bops == macs * (2 * 4 + 2 + 4 + log2_r)
 
 
+@pytest.mark.parametrize("attributes, hw_out", [
+    (dict(pads=[0, 0, 1, 1], strides=[2, 2]), 16),     # ONNX pads are [top, left, bottom, right]
+    ({}, 30),                                           # no pads, no strides: 0 and 1
+])
+def test_conv_output_size(attributes, hw_out):
+    """ConvMACs count the output of the graph, H_out W_out: asymmetric pads (15 rows before) and absent attributes"""
+    xq, x_inits = _quant("xq", "x", 8)
+    wq, w_inits = _quant("wq", "w", 8)
+    w = helper.make_tensor("w", TensorProto.FLOAT, [4, 4, 3, 3], np.zeros(4 * 4 * 3 * 3, dtype=np.float32))
+    conv = helper.make_node("Conv", ["xq_out", "wq_out"], ["y"], kernel_shape=[3, 3], **attributes)
+    graph = helper.make_graph([xq, wq, conv], "conv",
+                              [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 32, 32])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, hw_out, hw_out])],
+                              initializer=x_inits + w_inits + [w])
+    model = ModelWrapper(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])).transform(InferShapes())
+    assert profile_convolution(model, model.graph.node[-1]).macs == hw_out * hw_out * 4 * 4 * 3 * 3
+
+
 def test_conv_lut_bops():
     """Eq. bops_lut: a LUT conv has no MACs and the BOPs of its accumulations only, L_w L_x per product fewer"""
     args = dict(c_in=4, c_out=4, groups=1, hw=8, k=3, x_bits=4, w_bits=2)

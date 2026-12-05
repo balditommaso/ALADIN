@@ -19,6 +19,15 @@ from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.dory_l3 impor
     l3_requests, read_network_arrays, tiled_from_l3, wrapper_requests)
 
 MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+# the kernels mixed-sw compiles, whose work partition the latency model mirrors
+KERNEL_SOURCES = os.path.join(os.path.dirname(MODELS), "dory", "Hardware_targets", "PULP", "Backend_Kernels",
+                              "pulp-nn-mixed", "XpulpV2", "32bit", "src")
+
+
+def kernel_sources(directory, pattern=r".*\.c$"):
+    """{name: source} of the XpulpV2 kernels in src/<directory> whose file name matches pattern"""
+    path = os.path.join(KERNEL_SOURCES, directory)
+    return {f[:-2]: open(os.path.join(path, f)).read() for f in sorted(os.listdir(path)) if re.match(pattern, f)}
 
 
 @pytest.mark.parametrize("name, links", [("gvsoc", {"L2->L1", "L1->L2", "L3->L2", "L2->L3"}),
@@ -281,6 +290,142 @@ def test_depthwise_channel_groups(bits, group):
     assert sum(item.output_values for item in work) == 32 * 64
 
 
+@pytest.mark.parametrize("groups, c_in, c_out, depthwise", [
+    (1, 1, 16, False),          # a grayscale first layer: pulp_nn_conv (DORY: flag_DW = group > 1)
+    (1, 3, 16, False),
+    (32, 32, 32, True),
+    (2, 4, 4, False),           # grouped, two input channels per group
+])
+def test_depthwise_classification(groups, c_in, c_out, depthwise):
+    """the model calls a conv depthwise where DORY does, in its kernel name, its spec and the shared rule"""
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.descriptors import (
+        KernelComputeSpec, is_depthwise_conv)
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.source import infer_pulp_kernel_name
+    assert is_depthwise_conv(groups, c_in, c_out) == depthwise
+    node = SimpleNamespace(op_type="Conv", group=groups, input_channels=c_in, output_channels=c_out,
+                           input_activation_bits=8, output_activation_bits=8, weight_bits=8)
+    assert infer_pulp_kernel_name(node).startswith("pulp_nn_depthwise" if depthwise else "pulp_nn_conv")
+    kernel = KernelComputeSpec(name="k", input_height=8, input_width=8, input_channels=c_in, output_height=8,
+                               output_width=8, output_channels=c_out, kernel_height=3, kernel_width=3,
+                               stride_height=1, stride_width=1, padding_top=1, padding_bottom=1, padding_left=1,
+                               padding_right=1, groups=groups, kernel_kind="standard_conv")
+    assert kernel.is_depthwise == depthwise
+
+
+@pytest.mark.parametrize("neurons, cores, output_bits, counts", [
+    (10, 4, 8, [3, 3, 3, 1]),                       # ceil(10 / 4)
+    (10, 4, 4, [4, 4, 2, 0]),                       # 4-bit output: chunk += chunk & 1 (resnet/efficientnet case 3)
+    (10, 2, 4, [6, 4]),
+    (10, 8, 4, [2, 2, 2, 2, 2, 0, 0, 0]),
+    (10, 8, 2, [4, 4, 2, 0, 0, 0, 0, 0]),           # 2-bit output: (chunk + 3) & ~3
+    (10, 4, 32, [3, 3, 3, 1]),                      # no requantization (LinearNoQuant)
+])
+def test_linear_partition(neurons, cores, output_bits, counts):
+    """kernels/linear.py: the neurons of each core, as pulp_nn_linear_* splits them"""
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.kernels.linear import _linear_partition_ranges
+    assert [stop - start for start, stop in _linear_partition_ranges(neurons, cores, output_bits)] == counts
+
+
+@pytest.mark.parametrize("counts, inputs, weights", [
+    (dict(output_height=3, output_channels=2), 6, 2),           # input reloaded for every output-channel tile
+    (dict(output_height=2, output_channels=2, input_channels=3), 12, 12),     # nif innermost: weights every step
+    (dict(output_channels=4), 1, 4),                            # one input tile: loaded once, before the loop
+    (dict(output_channels=2, input_channels=3), 6, 6),          # fully connected, reduction tiled
+    (dict(output_height=3, output_channels=2, channels_coupled=True), 6, 2),    # depthwise: channels in one loop
+])
+def test_tile_loop_repetitions(counts, inputs, weights):
+    """
+    tiling.py: the transfers of a tiled layer as layer_L2_c_conv_template.c.t issues them: its loop nest is nof, h, w,
+    nif, and it loads the next input tile at every step when tile_dim_nif * tile_dim_h * tile_dim_w != 1 (also when
+    only the output channels change), the weights, k and lambda when the input or output channels change, and the
+    whole bias once, before the loop
+    """
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.tiling import TileLoopCounts
+    loops = TileLoopCounts(**counts)
+    assert loops.repetitions_for_role("input") == inputs
+    assert loops.repetitions_for_role("weights") == weights
+    assert loops.repetitions_for_role("constants") == weights
+    assert loops.repetitions_for_role("bias") == 1
+
+
+def test_lut_conv_has_no_lut_transfer():
+    """the LUT of a LUT convolution is filled in L1 by core 0, so its spec has no LUT transfer (only the bias, input,
+    weights and output transfers of the MAC convolution); the conv template issues no LUT DMA"""
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.specs.conv import make_single_tile_dory_conv_spec
+    template = open(os.path.join(os.path.dirname(MODELS), "dory", "Hardware_targets", "PULP", "PULP_gvsoc",
+                                 "Templates", "layer_templates", "layer_L2_c_conv_template.c.t")).read()
+    assert "DMA_copy_lut" not in template and "lut_buffer[" in template
+    names = {}
+    for implementation in ("mac", "lut"):
+        node = SimpleNamespace(input_channels=8, output_channels=16, input_dimensions=[4, 4], output_dimensions=[4, 4],
+                               kernel_shape=[3, 3], strides=[1, 1], pads=[1, 1, 1, 1], input_activation_bits=4,
+                               weight_bits=4, output_activation_bits=8, implementation=implementation, bias_memory=64,
+                               input_activation_memory=64, weight_memory=576, output_activation_memory=256,
+                               tiling_dimensions={"L1": {"lut_memory": 288}})
+        spec = make_single_tile_dory_conv_spec(node, "pulp_nn_conv_u4_u8_i4")
+        names[implementation] = [t.name for t in spec.dma_transfers]
+    assert names["lut"] == names["mac"] == ["bias", "input", "weights", "output"]
+
+
+def test_linear_partition_rounding_matches_kernels():
+    """
+    The model rounds a core's chunk to whole output bytes exactly where the kernels do: every XpulpV2 linear kernel
+    with a 4-bit output has chunk += chunk & 1, with a 2-bit output (chunk + 3) & ~3, and the others neither.
+    """
+    sources = {**kernel_sources("LinearQuant"), **kernel_sources("LinearNoQuant")}
+    assert len(sources) > 100
+    for name, source in sources.items():
+        output_bits = int(re.findall(r"_[ui](\d+)", name)[1])          # pulp_nn_linear[_lut]_<in>_<out>_<weights>
+        rounding = ("chunk += chunk & 0x1;" in source, "chunk = (chunk + 3) & ~0x3;" in source)
+        assert rounding == (output_bits == 4, output_bits == 2), name
+
+
+@pytest.mark.parametrize("out_h, out_w, cores, pixels", [
+    (8, 8, 8, [8] * 8),                             # one row per core
+    (2, 2, 8, [1, 1, 1, 1, 0, 0, 0, 0]),            # rows do not divide: pairs of cores split the width (Section 7.3)
+    (2, 2, 4, [1, 1, 1, 1]),
+    (2, 2, 2, [2, 2]),                              # one row of two pixels each
+    (6, 1, 8, [1, 1, 1, 1, 1, 1, 0, 0]),            # one column: no width split
+])
+def test_conv_partition(out_h, out_w, cores, pixels):
+    """kernels/conv.py: the output pixels of each core as pulp_nn_conv_* splits them (extra_chunk, then width halves)"""
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.descriptors import KernelComputeSpec
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.kernels.conv import partition_pulp_nn_spatial
+    kernel = KernelComputeSpec(name="k", input_height=out_h, input_width=out_w, input_channels=8,
+                               output_height=out_h, output_width=out_w, output_channels=8, kernel_height=3,
+                               kernel_width=3, stride_height=1, stride_width=1, padding_top=1, padding_bottom=1,
+                               padding_left=1, padding_right=1)
+    assert [work.output_pixels for work in partition_pulp_nn_spatial(kernel, cores)] == pixels
+
+
+@pytest.mark.parametrize("rows, cores, counts", [
+    (4, 8, [2, 2, 0, 0, 0, 0, 0, 0]),       # 2 cores busy: tested against NUM_CORES - 1 (Add24 in Section 7.3)
+    (4, 4, [1, 1, 1, 1]),
+    (4, 2, [2, 2]),
+    (3, 8, [2, 1, 0, 0, 0, 0, 0, 0]),
+    (30, 8, [4, 4, 4, 4, 4, 4, 4, 2]),
+])
+def test_pool_add_partition(rows, cores, counts):
+    """kernels/pooling.py, also for additions: the rows of each core in pulp_nn_add_* and the two-pass max pool"""
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.kernels.pooling import _pool_partition_counts
+    assert _pool_partition_counts(rows, cores) == counts
+
+
+def test_pool_add_partition_matches_kernels():
+    """
+    The add kernels and the two-pass max pool test the remainder of their rows against NUM_CORES - 1, not against the
+    n_cores - 1 active cores as the requantizing max pool (_requant_maxpool) does: _pool_partition_counts mirrors the
+    quirk (n_cores - 1 in the add kernels set off a GCC 7.1.1 LTO crash in resnet_case_2 on 8 cores, so it stays).
+    """
+    adds = kernel_sources("Add")
+    two_pass = kernel_sources(os.path.join("Pooling", "MaxPool"), r"pulp_nn_maxpool_[ui]\d\.c$")
+    requant = kernel_sources(os.path.join("Pooling", "MaxPool"), r"pulp_nn_maxpool_[ui]\d_[ui]\d\.c$")
+    assert len(adds) > 100 and two_pass and requant
+    for source in {**adds, **two_pass}.values():
+        assert "((dim_im_in_y & (NUM_CORES-1))!=0);" in source
+    assert all("((dim_im_out_y & (n_cores -1))!=0);" in source for source in requant.values())
+
+
 @pytest.mark.parametrize("implementation, bits, group", [("mac", 8, 1), ("mac", 4, 2), ("lut", 4, 2)])
 @pytest.mark.parametrize("height, stride, padding", [(2, 1, 1), (2, 2, 1), (4, 1, 0)])
 def test_depthwise_work_and_cycles(implementation, bits, group, height, stride, padding):
@@ -313,17 +458,19 @@ def test_depthwise_work_and_cycles(implementation, bits, group, height, stride, 
         + groups * size * c.depthwise_column + work["outputs"] * c.depthwise_output + c.depthwise_call)
 
 
+@pytest.mark.parametrize("pool", ["max", "avg"])
 @pytest.mark.parametrize("input_bits", [8, 4])
-def test_requant_pooling(input_bits):
+def test_requant_pooling(input_bits, pool):
     """
     kernels/pooling.py, DORY's RequantPooling (pulp_nn_maxpool_<in>_<out>): a global pool (one output row) runs on
     a single core; its work is the window values it compares (at the cost of 8-bit or sub-byte inputs) and the output
-    values it requantizes, plus the call; the other cores do nothing
+    values it requantizes, plus the call; the other cores do nothing. pulp_nn_avgpool_<in>_<out> has the same row
+    split and window loop (a sum for a compare), so it is costed alike
     """
     from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.descriptors import PoolKernelSpec
     from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.kernels.pooling import estimate_pool_compute
     c = load_characterization("gvsoc").kernels
-    kernel = PoolKernelSpec(name=f"pulp_nn_maxpool_u{input_bits}_i8", input_height=4, input_width=4, channels=64,
+    kernel = PoolKernelSpec(name=f"pulp_nn_{pool}pool_u{input_bits}_i8", input_height=4, input_width=4, channels=64,
                             output_height=1, output_width=1, kernel_height=4, kernel_width=4, stride_height=4,
                             stride_width=4, padding_top=0, padding_bottom=0, padding_left=0, padding_right=0,
                             input_bits=input_bits, output_bits=8)
@@ -341,6 +488,7 @@ def test_requant_pooling_family():
     node = SimpleNamespace(name="RequantPooling6", op_type="Pooling", implementation="default")
     assert calibration_family(node, {"automatic_metadata": {"kernel_name": "pulp_nn_maxpool_u4_i8"}}) == "requant_pooling"
     assert calibration_family(node, {"automatic_metadata": {"kernel_name": "pulp_nn_maxpool_u4"}}) == "pooling"
+    assert calibration_family(node, {"automatic_metadata": {"kernel_name": "pulp_nn_avgpool_u8_u8"}}) == "requant_pooling"
 
 
 def test_characterize_constants():

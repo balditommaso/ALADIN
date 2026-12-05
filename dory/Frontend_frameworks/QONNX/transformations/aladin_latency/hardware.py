@@ -6,8 +6,6 @@ from .descriptors import KernelComputeSpec
 
 
 def get_peak_mac_per_cycle_per_core(hw_spec: Mapping[str, Any], peak_key: str, kernel: KernelComputeSpec) -> float:
-    if kernel.peak_mac_per_cycle_per_core is not None:
-        return kernel.peak_mac_per_cycle_per_core
     peak = float(hw_spec['peak MAC/cycle'][peak_key])
     compute_model = hw_spec.get('compute_model', {})
     scope = str(compute_model.get('peak_scope', 'cluster'))

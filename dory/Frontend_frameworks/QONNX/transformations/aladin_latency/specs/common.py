@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, List
 
-from ..config import AutoSpecConfig
 from ..descriptors import DMATransferSpec, NodeExecutionSpec
-from ..utils import align_up, nonnegative_int
+from ..utils import nonnegative_int
 
 
 def is_supported_pulp_conv_node(node: Any) -> bool:
@@ -42,25 +41,6 @@ def is_supported_add_node(
         or 'reluadd' in name
         or 'addition' in name
     )
-
-
-def infer_generic_l1_offsets(node: Any, config: AutoSpecConfig) -> Dict[str, int]:
-    alignment = config.l1_alignment_bytes
-    guard = config.l1_guard_bytes
-    input_size = nonnegative_int(getattr(node, 'input_activation_memory', 0))
-    output_size = nonnegative_int(getattr(node, 'output_activation_memory', 0))
-    weight_size = nonnegative_int(getattr(node, 'weight_memory', 0))
-    bias_size = nonnegative_int(getattr(node, 'bias_memory', 0))
-    offsets: Dict[str, int] = {'input': 0}
-    cursor = input_size
-    offsets['output'] = align_up(cursor + guard, alignment)
-    cursor = offsets['output'] + output_size
-    if weight_size:
-        offsets['weights'] = align_up(cursor + guard, alignment)
-        cursor = offsets['weights'] + weight_size
-    if bias_size:
-        offsets['bias'] = align_up(cursor + guard, alignment)
-    return offsets
 
 
 def default_execution_spec(node: Any) -> NodeExecutionSpec:

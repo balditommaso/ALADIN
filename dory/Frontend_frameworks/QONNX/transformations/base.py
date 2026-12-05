@@ -21,18 +21,6 @@ class BaseTrasformation(Transformation):
             warn(f"{now} - WARNING [{self.__class__.__name__}] : {msg}")
             
             
-    def info_message(self, msg: str) -> str:
-        if self.verbose:
-            now = datetime.now()
-            print(f"{now} - INFO [{self.__class__.__name__}] : {msg}")
-            
-            
-    def debug_message(self, msg: str) -> str:
-        if self.verbose:
-            now = datetime.now()
-            print(f"{now} - DEBUG [{self.__class__.__name__}] : {msg}")
-            
-            
     def error_message(self, msg: str, e: ValueError) -> str:
         now = datetime.now()
         msg = f"{now} - ERROR [{self.__class__.__name__}] : {msg}"

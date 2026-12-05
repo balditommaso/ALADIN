@@ -124,7 +124,7 @@ class FoldStaticQuant(BaseTrasformation):
             # apply trasformation
             target_node = model.find_consumer(node.output[0])
             if target_node is None:
-                self.error_message(f"{node.name} is a dead leaf, check the QONNX graph.")
+                self.error_message(f"{node.name} is a dead leaf, check the QONNX graph.", ValueError)
                 
             param_shape = model.get_tensor_shape(node.input[0])
             is_bias = len(param_shape) == 1

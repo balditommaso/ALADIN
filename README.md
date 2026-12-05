@@ -139,7 +139,9 @@ Models
 
 `models/` is not versioned. The models come from the `model_zoo` repository, whose
 `export_aladin.py` exports every quantized model as an ALADIN-ready QONNX file (implementation tags
-applied, a reference input and output embedded); copy its output into `models/`. The names are:
+applied, a reference input and output embedded); copy its output into `models/`. The implementation
+configuration (the `implementation.json` of the workflow) is applied there, at export: ALADIN reads each
+layer's `implementation` attribute from the QONNX file. The names are:
 
 | File | Precision, chosen per layer |
 |---|---|

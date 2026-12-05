@@ -7,7 +7,6 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from .characterization import Characterization, load_characterization
 from .config import AutoSpecConfig, ControlCostModel, ExecutionConfig, KernelCostModel, LinkModel, TilingModelConfig
-from .descriptors import PartitionMode
 from .engine import process
 from .reporting import print_latencies
 
@@ -29,7 +28,6 @@ class LatencyEstimator:
     control_cost: ControlCostModel = field(default_factory=ControlCostModel)
     tiling: TilingModelConfig = field(default_factory=TilingModelConfig)
     peak_key: str = "8bits"
-    partition_mode: PartitionMode = "implementation_exact"
 
     @classmethod
     def from_characterization(
@@ -77,7 +75,6 @@ class LatencyEstimator:
             control_cost=self.control_cost,
             tiling=self.tiling,
             peak_key=self.peak_key,
-            partition_mode=self.partition_mode,
         )
 
     @staticmethod
