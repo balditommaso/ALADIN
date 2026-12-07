@@ -1,0 +1,141 @@
+
+#include "pmsis.h"
+#include "pulp_nn_utils.h"
+
+
+
+void pulp_nn_linear_lut_u8_u4_i2(
+                        uint8_t *pIn,
+                        int8_t *pBias,
+                        uint8_t *pOut,
+                        int8_t *pWeight,
+                        int8_t *pLUT,
+                        int64_t *pKappa,
+                        int64_t *pLambda,
+                        uint16_t out_mult,
+                        uint16_t out_shift,
+                        uint16_t dim_vec,
+                        uint16_t num_o_neurons,
+                        uint8_t flag_relu,
+                        uint8_t flag_batch_norm)
+{
+    int8_t mask = 0xf0;
+    int8_t n_mask = ~ mask;
+    int8_t off = 0x04;
+    uint16_t dim_vec_in = dim_vec;
+    uint16_t dim_vec_wt = dim_vec >> 2;
+
+    int core_id = pi_core_id();
+    int Log2Core = log2(NUM_CORES);
+    int chunk = (num_o_neurons >> Log2Core) + ((num_o_neurons & (NUM_CORES-1))!=0);
+    int start = min((chunk << (chunk == 1)) * core_id, num_o_neurons);
+    int stop = min(start + (chunk << (chunk == 1)), num_o_neurons);
+
+    v4u vecA[4];
+    v4s vecB[4];
+    v4s vecB2[4];
+
+    uint8_t *pOutBuffer = (uint8_t *) pOut + (start >> 1);
+
+    int i;
+    int64_t *k1 = pKappa + start;
+    int64_t *lambda1 = pLambda + start;
+
+    for(i = start; i < stop; i += 2)
+    {
+        int sum = 0;
+        int sum2 = 0;
+        if (pBias != NULL)
+        {
+          sum = *(int32_t *)(pBias + 4*i);
+          sum2 = *(int32_t *)(pBias + 4*i + 4);
+        }
+
+
+        uint8_t *pA = pIn;
+        int8_t *pB = pWeight + (i * dim_vec_wt);
+        int8_t *pB2 = pB + dim_vec_wt;
+
+        for (int j=0; j<(dim_vec >> 4); j++)
+        {
+          vecA[0] = *((v4u*)pA);
+          pA+=4;
+          vecA[1] = *((v4u*)pA);
+          pA+=4;
+          vecA[2] = *((v4u*)pA);
+          pA+=4;
+          vecA[3] = *((v4u*)pA);
+          pulp_nn_i2_to_i8(pB,vecB);
+          pulp_nn_i2_to_i8(pB2,vecB2);
+          sum = pulp_nn_look_up_u8_i32_i2(pLUT, vecA[0], vecB[0], sum);
+          sum = pulp_nn_look_up_u8_i32_i2(pLUT, vecA[1], vecB[1], sum);
+          sum = pulp_nn_look_up_u8_i32_i2(pLUT, vecA[2], vecB[2], sum);
+          sum = pulp_nn_look_up_u8_i32_i2(pLUT, vecA[3], vecB[3], sum);
+          sum2 = pulp_nn_look_up_u8_i32_i2(pLUT, vecA[0], vecB2[0], sum2);
+          sum2 = pulp_nn_look_up_u8_i32_i2(pLUT, vecA[1], vecB2[1], sum2);
+          sum2 = pulp_nn_look_up_u8_i32_i2(pLUT, vecA[2], vecB2[2], sum2);
+          sum2 = pulp_nn_look_up_u8_i32_i2(pLUT, vecA[3], vecB2[3], sum2);
+          pA+=4;
+          pB+=4;
+          pB2+=4;
+        }
+        uint16_t col_cnt = dim_vec & 0xf;
+        while (col_cnt)
+        {
+          uint8_t inA = *pA;
+          pA++;
+          uint8_t inA2 = *pA;
+          pA++;
+          uint8_t inA3 = *pA;
+          pA++;
+          uint8_t inA4 = *pA;
+          pA++;
+          int8_t inB = (int8_t) bitext((int) *pB, 2, 0);
+          int8_t inB2 = (int8_t) bitext((int) *pB, 2, 2);
+          int8_t inB3 = (int8_t) bitext((int) *pB, 2, 4);
+          int8_t inB4 = (int8_t) bitext((int) *pB, 2, 6);
+          pB++;
+          int8_t inB5 = (int8_t) bitext((int) *pB2, 2, 0);
+          int8_t inB6 = (int8_t) bitext((int) *pB2, 2, 2);
+          int8_t inB7 = (int8_t) bitext((int) *pB2, 2, 4);
+          int8_t inB8 = (int8_t) bitext((int) *pB2, 2, 6);
+          pB2++;
+          sum += inA * inB;
+          sum += inA2 * inB2;
+          sum += inA3 * inB3;
+          sum += inA4 * inB4;
+          sum2 += inA * inB5;
+          sum2 += inA2 * inB6;
+          sum2 += inA3 * inB7;
+          sum2 += inA4 * inB8;
+          col_cnt--;
+        }
+        if (flag_batch_norm && flag_relu)
+        {
+          sum = pulp_nn_bn_quant_u4(sum, *k1, *lambda1, out_shift);
+          sum2 = pulp_nn_bn_quant_u4(sum2, *(k1 + 1), *(lambda1 + 1), out_shift);
+          *pOutBuffer = bitins(sum, n_mask, sum2, mask, off);
+          pOutBuffer++;
+          k1+=2;
+          lambda1+=2;
+        }
+        else
+        {
+          if (flag_relu == 1)
+          {
+            sum = pulp_nn_quant_u4(sum, out_mult, out_shift);
+            sum2 = pulp_nn_quant_u4(sum2, out_mult, out_shift);
+            *pOutBuffer = bitins(sum, n_mask, sum2, mask, off);
+            pOutBuffer++;
+          }
+          else
+          {
+            sum = (uint8_t) clip4(sum >> out_shift);
+            sum2 = (uint8_t) clip4(sum2 >> out_shift);
+            *pOutBuffer = bitins(sum, n_mask, sum2, mask, off);
+            pOutBuffer++;
+          }
+        }
+    }
+    pi_cl_team_barrier(0);
+}

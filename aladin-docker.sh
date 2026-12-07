@@ -2,7 +2,7 @@
 # Run a command in the ALADIN Docker image, on this repository, from the host (no devcontainer needed):
 #
 #   ./aladin-docker.sh python scripts/experiment.py --model "resnet_case 1" --platform 1 --run-on board
-#   ./aladin-docker.sh pytest -n 8
+#   ./aladin-docker.sh python scripts/calibrate.py --campaign output/campaign/gvsoc
 #   ./aladin-docker.sh make -C application all platform=fpga DEBUG=1
 #   ./aladin-docker.sh bash                                   # a shell
 #

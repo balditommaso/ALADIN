@@ -1,0 +1,394 @@
+
+#include "pmsis.h"
+#include "pulp_nn_utils.h"
+#include "pulp_nn_kernels.h"
+<%
+act_prec = int(config.kernel.act_prec[0:2])
+act_t = f"int{act_prec}_t"
+def su(sgn):
+    return 's' if sgn else 'u'
+def u_(sgn):
+    return '' if sgn else 'u'
+def s_(sgn):
+    return 's' if sgn else ''
+
+pt_in = f"{u_(config.kernel.in_signed)}int8_t"
+vt_in = f"v4{su(config.kernel.in_signed)}"
+int_t_in = f"{u_(config.kernel.in_signed)}int32_t"
+pt_out = f"{u_(config.kernel.out_signed)}int8_t"
+macload_fn = f"MacLoad{s_(config.kernel.in_signed)}4"
+sumdotp_fn = f"SumDotp{s_(config.kernel.in_signed)}4"
+out_clip_fn = f"clip{s_(config.kernel.out_signed)}{config.kernel.out_data_t}"
+bex = f"bitext{u_(config.kernel.in_signed)}"
+%>
+
+void ${config.fn_name}(
+                        ${pt_in} *pIn,
+                        ${pt_in} *pIm2ColBuffer,
+                        int8_t *pBias,
+                        ${pt_out} *pOut,
+                        int8_t *pWeight,
+                        ${act_t} *pKappa,
+                        ${act_t} *pLambda,
+                        uint16_t out_mult,
+                        uint16_t out_shift,
+                        uint16_t dim_in_x,
+                        uint16_t dim_in_y,
+                        uint16_t ch_in,
+                        uint16_t dim_out_x,
+                        uint16_t dim_out_y,
+                        uint16_t ch_out,
+                        uint16_t dim_kernel_x,
+                        uint16_t dim_kernel_y,
+                        uint16_t padding_y_top,
+                        uint16_t padding_y_bottom,
+                        uint16_t padding_x_left,
+                        uint16_t padding_x_right,
+                        uint16_t stride_x,
+                        uint16_t stride_y,
+                        uint8_t flag_relu,
+                        uint8_t flag_batch_norm)
+{
+%if config.kernel.in_data_t == 8:
+  uint16_t ch_in_r = ch_in;
+%elif config.kernel.in_data_t == 4:
+  uint16_t ch_in_r = ch_in >> 1;
+%else:
+  uint16_t ch_in_r = ch_in >> 2;
+%endif
+%if config.kernel.out_data_t == 8:
+  uint16_t ch_out_r = ch_out;
+%elif config.kernel.out_data_t == 4:
+  uint16_t ch_out_r = ch_out >> 1;
+%else:
+  uint16_t ch_out_r = ch_out >> 2;
+%endif
+
+  int core_id = pi_core_id();
+  int i_out_y, i_out_x, i_ker_y, i_ker_x;
+  int Log2Core;
+
+  uint8_t extra_chunk = ((dim_out_y & (NUM_CORES-1)) != 0);
+  uint8_t extra_chunk_r;
+  uint16_t dim_out_x_r;
+  uint8_t section;
+  int core_id_r;
+
+  if(extra_chunk && dim_out_x > 1)
+  {
+    Log2Core = log2(NUM_CORES >> 1);
+    core_id_r = (core_id >> 1);
+    dim_out_x_r = (dim_out_x >> 1);
+    section = (core_id & 0x1);
+    extra_chunk_r = ((dim_out_y & ((NUM_CORES >> 1) - 1)) != 0);
+  }
+  else
+  {
+    Log2Core = log2(NUM_CORES);
+    core_id_r = core_id;
+    dim_out_x_r = dim_out_x;
+    section = 0;
+    extra_chunk_r = extra_chunk;
+    extra_chunk = 0;
+  }
+
+  uint8_t flag_dim_out_x_odd = dim_out_x & 0x01;
+
+  int chunk = (dim_out_y >> Log2Core) + extra_chunk_r;
+
+  int start_pixel = min((chunk * core_id_r), dim_out_y);
+  int stop_pixel = min(start_pixel + chunk, dim_out_y);
+
+  ${pt_out} *pOutBuffer = pOut + (start_pixel * ch_out_r * dim_out_x) + (section * ch_out_r * dim_out_x_r);
+%if config.kernel.in_data_t < 8:  
+  ${pt_in} *pIm2Col = pIm2ColBuffer + (2 * core_id * ch_in);
+%endif
+
+  for (i_out_y = start_pixel; i_out_y < stop_pixel; i_out_y++)
+  {
+    i_out_x= (section * dim_out_x_r);
+
+    for(int n = 0; n<((dim_out_x_r + (section * flag_dim_out_x_odd)) >> 1); n++)
+    {
+%if config.kernel.in_data_t < 8:
+      ${config.im2col_fn}(pIn + (i_out_x * ch_in_r) + (i_out_y * dim_in_x * ch_in_r), pIm2Col, ch_in<<1);
+%else:
+      ${pt_in} *pIm2Col = (pIn + (i_out_x * ch_in) + (i_out_y * dim_in_x * ch_in));
+%endif
+      pOutBuffer = ${config.mat_mul_fn}(
+          pIm2Col,
+          pBias,
+          pOutBuffer,
+          pOutBuffer + ch_out_r,
+          pWeight,
+          pKappa,
+          pLambda,
+          out_mult,
+          out_shift,
+          (ch_in * dim_kernel_x * dim_kernel_y),
+          ch_out,
+          flag_relu,
+          flag_batch_norm
+          );
+      i_out_x+=2;
+    }
+
+    if(((dim_out_x_r + (section * flag_dim_out_x_odd)) & 0x0001))
+    {
+  %if config.kernel.out_data_t == 2:
+      int8_t mask2 = 0x0c;
+      int8_t n_mask2 = ~ mask2;
+      int8_t mask4 = 0x30;
+      int8_t n_mask4 = ~ mask4;
+      int8_t mask6 = 0xc0;
+      int8_t n_mask6 = ~ mask6;
+      int8_t off2 = 2;
+      int8_t off4 = 4;
+      int8_t off6 = 6;
+  %elif config.kernel.out_data_t == 4:
+      int8_t mask = 0xf0;
+      int8_t n_mask = ~ mask;
+      int8_t off = 0x04;
+  %endif
+      const int8_t *pA = pWeight;
+      int i;
+      ${act_t} * k1 = pKappa;
+      ${act_t} * lambda1 = pLambda;
+      // like k1/lambda1: a core with several rows reaches this leftover once per row, each from the first channel
+      int8_t *pBias1 = pBias;
+  %if config.kernel.wt_data_t == 2:
+      v4s inA[4];
+      ${vt_in} inB;
+  %elif config.kernel.wt_data_t == 4:
+      v4s inA[2];
+      ${vt_in} inB;
+  %endif
+  %if config.kernel.out_data_t == 4:
+      ${pt_out} out[2];
+  %elif config.kernel.out_data_t == 2:
+      ${pt_out} out[4];
+  %endif
+      for(i = 0; i < ch_out; i++)
+      {
+        int sum = 0;
+        if (pBias1 != NULL)
+        {
+          sum = *((int*) pBias1);   // int32 bias, as the matmul of the main path reads it
+          pBias1 += 4;
+        }
+
+        ${pt_in} *pB = (pIn + (i_out_x * ch_in) + (i_out_y * dim_in_x * ch_in));
+  %if config.kernel.wt_data_t == 8:
+        uint16_t col_cnt_im2col = ch_in * dim_kernel_x * dim_kernel_y >> 2;
+  %elif config.kernel.wt_data_t == 4:
+        uint16_t col_cnt_im2col = ch_in * dim_kernel_x * dim_kernel_y >> 3;
+  %elif config.kernel.wt_data_t == 2:
+        uint16_t col_cnt_im2col = ch_in * dim_kernel_x * dim_kernel_y >> 4;
+  %endif
+        for(int j=0; j < col_cnt_im2col; j++)
+        {
+  %if config.kernel.wt_data_t == 2:
+          inB = *((${vt_in}*) pB);
+
+          pB+=4;
+
+          pA = ${config.unpack_fn}(pA,inA);
+
+          sum = SumDotp4(inB, inA[0], sum);
+
+          inB = *((${vt_in}*) pB);
+
+          pB+=4;
+
+          sum = SumDotp4(inB, inA[1], sum);
+
+          inB = *((${vt_in}*) pB);
+
+          pB+=4;
+
+          sum = SumDotp4(inB, inA[2], sum);
+
+          inB = *((${vt_in}*) pB);
+
+          pB+=4;
+
+          sum = SumDotp4(inB, inA[3], sum);
+  %elif config.kernel.wt_data_t == 4:
+          inB = *((${vt_in}*) pB);
+
+          pB+=4;
+
+          pA = ${config.unpack_fn}(pA,inA);
+
+          sum = SumDotp4(inB, inA[0], sum);
+
+          inB = *((${vt_in}*) pB);
+
+          sum = SumDotp4(inB, inA[1], sum);
+
+          pB+=4;
+  %else:
+          v4s inA = *((v4s*) pA);
+          ${vt_in} inB = *((${vt_in}*) pB);
+
+          sum = SumDotp4(inB, inA, sum);
+          pA+=4;
+          pB+=4;
+  %endif
+        }
+  %if config.kernel.wt_data_t == 2:
+        col_cnt_im2col = (ch_in * dim_kernel_y * dim_kernel_x) & 0xf;
+  %elif config.kernel.wt_data_t == 4:
+        col_cnt_im2col = (ch_in * dim_kernel_y * dim_kernel_x) & 0x7;
+  %else:
+        col_cnt_im2col = (ch_in * dim_kernel_y * dim_kernel_x) & 0x3;
+  %endif
+        while (col_cnt_im2col)
+        {
+  %if config.kernel.wt_data_t == 2:
+          int8_t inA1 = (int8_t) bitext((int) *pA, 2, 0);
+          ${pt_in} inB1 = *pB++;
+          sum += inA1 * inB1;
+          inA1 = (int8_t) bitext((int) *pA, 2, 2);
+          inB1 = *pB++;
+          sum += inA1 * inB1;
+          inA1 = (int8_t) bitext((int) *pA, 2, 4);
+          inB1 = *pB++;
+          sum += inA1 * inB1;
+          inA1 = (int8_t) bitext((int) *pA, 2, 6);
+          inB1 = *pB++;
+          sum += inA1 * inB1;
+
+          pA++;
+          col_cnt_im2col-=4;
+  %elif config.kernel.wt_data_t == 4:
+          int8_t inA1 = (int8_t) bitext((int) *pA, 4, 0);
+          ${pt_in} inB1 = *pB++;
+          sum += inA1 * inB1;
+          inA1 = (int8_t) bitext((int) *pA, 4, 4);
+          inB1 = *pB++;
+          sum += inA1 * inB1;
+
+          pA++;
+          col_cnt_im2col-=2;
+  %else:
+          int8_t inA1 = *pA++;
+          ${pt_in} inB1 = *pB++;
+          asm volatile("": : :"memory");
+          sum += inA1 * inB1;
+
+          col_cnt_im2col--;
+  %endif
+        }
+  %if config.kernel.out_data_t == 8 or config.kernel.quantization == 'shift_clip':
+        if (flag_batch_norm && flag_relu)
+        {
+  %if config.kernel.out_data_t == 8:
+          *pOutBuffer = ${config.bn_fn}(sum, *k1, *lambda1, out_shift);
+          k1++;
+          lambda1++;
+          pOutBuffer++;
+  %elif config.kernel.out_data_t == 4:
+          uint8_t i_o = i & 0x01;
+          out[i_o] = ${config.bn_fn}(sum, *k1, *lambda1, out_shift);
+          k1++;
+          lambda1++;
+          if(i_o == 0x01)
+          {
+            *pOutBuffer = bitins(out[0], n_mask, out[1], mask, off);
+            pOutBuffer++;
+          }
+  %elif config.kernel.out_data_t == 2:
+          uint8_t i_o = i & 0x03;
+          out[i_o] = ${config.bn_fn}(sum, *k1, *lambda1, out_shift);
+          k1++;
+          lambda1++;
+          if(i_o == 0x03)
+          {
+            out[0] = bitins(out[0], n_mask2, out[1], mask2, off2);
+            out[0] = bitins(out[0], n_mask4, out[2], mask4, off4);
+            *pOutBuffer = bitins(out[0], n_mask6, out[3], mask6, off6);
+            pOutBuffer++;
+          }
+  %endif
+        }
+        else
+        {
+          if(flag_relu == 1)
+          {
+  %if config.kernel.out_data_t == 8:
+            *pOutBuffer = ${config.relu_fn}(sum, out_mult, out_shift);
+            pOutBuffer++;
+  %elif config.kernel.out_data_t == 4:
+            uint8_t i_o = i & 0x01;
+            out[i_o] = ${config.relu_fn}(sum, out_mult, out_shift);
+            if(i_o == 0x01)
+            {
+              *pOutBuffer = bitins(out[0], n_mask, out[1], mask, off);
+              pOutBuffer++;
+            }
+  %elif config.kernel.out_data_t == 2:
+            uint8_t i_o = i & 0x03;
+            out[i_o] = ${config.relu_fn}(sum, out_mult, out_shift);
+            if(i_o == 0x03)
+            {
+              out[0] = bitins(out[0], n_mask2, out[1], mask2, off2);
+              out[0] = bitins(out[0], n_mask4, out[2], mask4, off4);
+              *pOutBuffer = bitins(out[0], n_mask6, out[3], mask6, off6);
+              pOutBuffer++;
+            }
+  %endif
+          }
+          else
+          {
+  %if config.kernel.out_data_t == 8:
+            *pOutBuffer = (${pt_out}) ${out_clip_fn}(sum >> out_shift);
+            pOutBuffer++;
+  %elif config.kernel.out_data_t == 4:
+            uint8_t i_o = i & 0x01;
+            out[i_o] = (${pt_out}) ${out_clip_fn}(sum >> out_shift);
+            if(i_o == 0x01)
+            {
+              *pOutBuffer = bitins(out[0], n_mask, out[1], mask, off);
+              pOutBuffer++;
+            }
+  %elif config.kernel.out_data_t == 2:
+            uint8_t i_o = i & 0x03;
+            out[i_o] = (${pt_out}) ${out_clip_fn}(sum >> out_shift);
+            if(i_o == 0x03)
+            {
+              out[0] = bitins(out[0], n_mask2, out[1], mask2, off2);
+              out[0] = bitins(out[0], n_mask4, out[2], mask4, off4);
+              *pOutBuffer = bitins(out[0], n_mask6, out[3], mask6, off6);
+              pOutBuffer++;
+            }
+  %endif
+          }
+        }
+  %elif config.kernel.out_data_t == 4:
+        uint8_t i_o = i & 0x01;
+        out[i_o] = pulp_nn_i4_quant(sum, pThr);
+        pThr++;
+        if(i_o == 0x01)
+        {
+          *pOutBuffer = bitins(out[0], n_mask, out[1], mask, off);
+          pOutBuffer++;
+        }
+  %elif config.kernel.out_data_t == 2:
+        uint8_t i_o = i & 0x03;
+        out[i_o] = pulp_nn_i2_quant(sum, pThr);
+        pThr++;
+        if(i_o == 0x03)
+        {
+          out[0] = bitins(out[0], n_mask2, out[1], mask2, off2);
+          out[0] = bitins(out[0], n_mask4, out[2], mask4, off4);
+          *pOutBuffer = bitins(out[0], n_mask6, out[3], mask6, off6);
+          pOutBuffer++;
+        }
+  %endif
+      }
+    }
+    pOutBuffer+=(extra_chunk * ((dim_out_x_r + ((1 - section) * flag_dim_out_x_odd)) * ch_out));
+  }
+  pi_cl_team_barrier(0);
+}

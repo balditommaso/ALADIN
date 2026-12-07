@@ -1,0 +1,377 @@
+
+
+<%
+def u_(sgn):
+    return '' if sgn else 'u'
+
+
+pt_in = f"{u_(config.kernel.in_signed)}int8_t"
+pt_out = f"{u_(config.kernel.out_signed)}int8_t"
+%>\
+
+
+#ifndef __PULPNN_TEST_DATA_ALLOCATION__
+#define __PULPNN_TEST_DATA_ALLOCATION__
+
+#define DIM_IM_IN_X ${config.layer.dim_in_x}
+#define DIM_IM_IN_Y ${config.layer.dim_in_y}
+#define CH_IM_IN ${config.layer.ch_in}
+#define DIM_IM_OUT_X ${config.layer.dim_out_x}
+#define DIM_IM_OUT_Y ${config.layer.dim_out_y}
+#define CH_IM_OUT ${config.layer.ch_out}
+%if config.kernel.type != 'add':
+#define DIM_KERNEL_X ${config.layer.ker_x}
+#define DIM_KERNEL_Y ${config.layer.ker_y}
+#define PADDING_Y_TOP ${config.layer.pad_y_top}
+#define PADDING_Y_BOTTOM ${config.layer.pad_y_bot}
+#define PADDING_X_LEFT ${config.layer.pad_x_left}
+#define PADDING_X_RIGHT ${config.layer.pad_x_right}
+#define STRIDE_X ${config.layer.stride_x}
+#define STRIDE_Y ${config.layer.stride_y}
+%endif
+%if config.kernel.type == 'maxpool' or config.kernel.type == 'avgpool':
+#define POOL_KERNEL ${config.layer.pool_kernel}
+#define POOL_STRIDE ${config.layer.pool_stride}
+%endif
+
+%if config.kernel.type not in ['add', 'avgpool']:
+%if config.layer.bn == True:
+PI_L2 int32_t KAPPA_L2[CH_IM_OUT] = KAPPA;
+PI_L1 int32_t KAPPA_L1[CH_IM_OUT];
+PI_L2 int32_t LAMBDA_L2[CH_IM_OUT] = LAMBDA;
+PI_L1 int32_t LAMBDA_L1[CH_IM_OUT];
+%else:
+PI_L1 int32_t *KAPPA_L1 = NULL;
+PI_L1 int32_t *LAMBDA_L1 = NULL;
+%endif
+%if config.kernel.quantization == 'thresholds' and config.kernel.out_data_t == 2:
+PI_L2 int16_t THR_INT2_L2[CH_IM_OUT << 2] = THR_INT2;
+PI_L1 int16_t THR_INT2_L1[CH_IM_OUT << 2];
+%elif config.kernel.quantization == 'thresholds' and config.kernel.out_data_t == 4:
+PI_L2 int16_t THR_INT4_L2[CH_IM_OUT << 4] = THR_INT4;
+PI_L1 int16_t THR_INT4_L1[CH_IM_OUT << 4];
+%endif
+%endif
+
+%if config.kernel.type == 'matmul':
+PI_L2 ${pt_in} IN_INT8_L2[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)] = IN_INT8;
+PI_L1 ${pt_in} IN_INT8_L1[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)];
+%if config.kernel.out_data_t == 2:
+PI_L2 ${pt_out} OUT_INT2_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT2;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+%elif config.kernel.out_data_t == 4:
+PI_L2 ${pt_out} OUT_INT4_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT4;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+%else:
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT8;
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+%endif
+%if config.kernel.wt_data_t == 2:
+PI_L2 int8_t WEIGHT_INT2_L2[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT)] = WEIGHT_INT2;
+PI_L1 int8_t WEIGHT_INT8_L1[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT) >> 2];
+%elif config.kernel.wt_data_t == 4:
+PI_L2 int8_t WEIGHT_INT4_L2[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT)] = WEIGHT_INT4;
+PI_L1 int8_t WEIGHT_INT8_L1[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT) >> 1];
+%elif config.kernel.wt_data_t == 8:
+PI_L2 int8_t WEIGHT_INT8_L2[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT)] = WEIGHT_INT8;
+PI_L1 int8_t WEIGHT_INT8_L1[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT)];
+%endif
+%if config.layer.bias == True:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = BIAS;
+%else:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = {0};
+%endif
+%elif config.kernel.type in ['convolution', 'pointwise', 'avgpool']:
+%if config.kernel.in_data_t == 2:
+PI_L2 ${pt_in} IN_INT2_L2[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)] = IN_INT2;
+PI_L1 ${pt_in} IN_INT8_L1[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN) >> 2];
+%elif config.kernel.in_data_t == 4:
+PI_L2 ${pt_in} IN_INT4_L2[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)] = IN_INT4;
+PI_L1 ${pt_in} IN_INT8_L1[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN) >> 1];
+%else:
+PI_L2 ${pt_in} IN_INT8_L2[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)] = IN_INT8;
+PI_L1 ${pt_in} IN_INT8_L1[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)];
+%endif
+%if config.kernel.out_data_t == 2:
+PI_L2 ${pt_out} OUT_INT2_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT2;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+%elif config.kernel.out_data_t == 4:
+PI_L2 ${pt_out} OUT_INT4_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT4;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+%else:
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT8;
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+%endif
+%if  config.kernel.type in ['convolution', 'pointwise']:
+%if config.kernel.wt_data_t == 2:
+PI_L2 int8_t WEIGHT_INT2_L2[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT)] = WEIGHT_INT2;
+PI_L1 int8_t WEIGHT_INT8_L1[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT) >> 2];
+%elif config.kernel.wt_data_t == 4:
+PI_L2 int8_t WEIGHT_INT4_L2[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT)] = WEIGHT_INT4;
+PI_L1 int8_t WEIGHT_INT8_L1[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT) >> 1];
+%elif config.kernel.wt_data_t == 8:
+PI_L2 int8_t WEIGHT_INT8_L2[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT)] = WEIGHT_INT8;
+PI_L1 int8_t WEIGHT_INT8_L1[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN * CH_IM_OUT)];
+%endif
+%if config.kernel.extentions == 'XpulpV2':
+PI_L1 ${pt_in} IM2COL_L1[((CH_IM_IN * DIM_KERNEL_X * DIM_KERNEL_Y) << 1) * NUM_CORES];
+%elif config.kernel.extentions == 'XpulpNN':
+%if max(config.kernel.in_data_t, config.kernel.wt_data_t) == 8:
+%if config.kernel.matmul_fmt == '4x2':
+PI_L1 ${pt_in} IM2COL_L1[((CH_IM_IN * DIM_KERNEL_X * DIM_KERNEL_Y) << 1) * NUM_CORES];
+%elif config.kernel.matmul_fmt == '4x4':
+PI_L1 ${pt_in} IM2COL_L1[((CH_IM_IN * DIM_KERNEL_X * DIM_KERNEL_Y) << 2) * NUM_CORES];
+%endif
+%elif max(config.kernel.in_data_t, config.kernel.wt_data_t) == 4:
+%if config.kernel.matmul_fmt == '4x2':
+PI_L1 ${pt_in} IM2COL_L1[(((CH_IM_IN >> 1) * DIM_KERNEL_X * DIM_KERNEL_Y) << 1) * NUM_CORES];
+%elif config.kernel.matmul_fmt == '4x4':
+PI_L1 ${pt_in} IM2COL_L1[(((CH_IM_IN >> 1) * DIM_KERNEL_X * DIM_KERNEL_Y) << 2) * NUM_CORES];
+%endif
+%elif max(config.kernel.in_data_t, config.kernel.wt_data_t) == 2:
+%if config.kernel.matmul_fmt == '4x2':
+PI_L1 ${pt_in} IM2COL_L1[(((CH_IM_IN >> 2) * DIM_KERNEL_X * DIM_KERNEL_Y) << 1) * NUM_CORES];
+%elif config.kernel.matmul_fmt == '4x4':
+PI_L1 ${pt_in} IM2COL_L1[(((CH_IM_IN >> 2) * DIM_KERNEL_X * DIM_KERNEL_Y) << 2) * NUM_CORES];
+%endif
+%endif
+%elif config.kernel.extentions == 'XpulpNN-mixed':
+%if max(config.kernel.in_data_t, config.kernel.wt_data_t) == 8:
+%if config.kernel.matmul_fmt == '4x2':
+PI_L1 ${pt_in} IM2COL_L1[((CH_IM_IN * DIM_KERNEL_X * DIM_KERNEL_Y) << 1) * NUM_CORES];
+%elif config.kernel.matmul_fmt == '4x4':
+PI_L1 ${pt_in} IM2COL_L1[((CH_IM_IN * DIM_KERNEL_X * DIM_KERNEL_Y) << 2) * NUM_CORES];
+%endif
+%elif max(config.kernel.in_data_t, config.kernel.wt_data_t) == 4:
+%if config.kernel.matmul_fmt == '4x2':
+PI_L1 ${pt_in} IM2COL_L1[(((CH_IM_IN >> 1) * DIM_KERNEL_X * DIM_KERNEL_Y) << 1) * NUM_CORES];
+%elif config.kernel.matmul_fmt == '4x4':
+PI_L1 ${pt_in} IM2COL_L1[(((CH_IM_IN >> 1) * DIM_KERNEL_X * DIM_KERNEL_Y) << 2) * NUM_CORES];
+%endif
+%elif max(config.kernel.in_data_t, config.kernel.wt_data_t) == 2:
+%if config.kernel.matmul_fmt == '4x2':
+PI_L1 ${pt_in} IM2COL_L1[(((CH_IM_IN >> 2) * DIM_KERNEL_X * DIM_KERNEL_Y) << 1) * NUM_CORES];
+%elif config.kernel.matmul_fmt == '4x4':
+PI_L1 ${pt_in} IM2COL_L1[(((CH_IM_IN >> 2) * DIM_KERNEL_X * DIM_KERNEL_Y) << 2) * NUM_CORES];
+%endif
+%endif
+%endif
+%if config.layer.bias == True:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = BIAS;
+%else:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = {0};
+%endif
+%endif
+%elif config.kernel.type == 'depthwise':
+%if config.kernel.in_data_t == 2:
+PI_L2 ${pt_in} IN_INT2_L2_HWC[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)] = IN_INT2;
+PI_L2 ${pt_in} IN_INT8_L2_HWC[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN) >> 2];
+PI_L1 ${pt_in} IN_INT8_L1_CHW[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN) >> 2];
+%elif config.kernel.in_data_t == 4:
+PI_L2 ${pt_in} IN_INT4_L2_HWC[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)] = IN_INT4;
+PI_L2 ${pt_in} IN_INT8_L2_HWC[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN) >> 1];
+PI_L1 ${pt_in} IN_INT8_L1_CHW[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN) >> 1];
+%else:
+PI_L2 ${pt_in} IN_INT8_L2_HWC[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)] = IN_INT8;
+PI_L1 ${pt_in} IN_INT8_L1_CHW[(DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_IN)];
+%endif
+%if config.kernel.out_data_t == 2:
+PI_L2 ${pt_out} OUT_INT2_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT2;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+%elif config.kernel.out_data_t == 4:
+PI_L2 ${pt_out} OUT_INT4_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT4;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+%else:
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT8;
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+%endif
+%if config.kernel.wt_data_t == 2:
+PI_L2 int8_t WEIGHT_INT2_L2_CHW[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN)] = WEIGHT_INT2;
+PI_L2 int8_t WEIGHT_INT2_L2_HWC[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN)];
+PI_L2 int8_t WEIGHT_INT8_L2_HWC[((DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN) >> 2)];
+PI_L1 int8_t WEIGHT_INT8_L1_CHW[((DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN) >> 2)];
+%elif config.kernel.wt_data_t == 4:
+PI_L2 int8_t WEIGHT_INT4_L2_CHW[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN)] = WEIGHT_INT4;
+PI_L2 int8_t WEIGHT_INT4_L2_HWC[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN)];
+PI_L2 int8_t WEIGHT_INT8_L2_HWC[((DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN) >> 1)];
+PI_L1 int8_t WEIGHT_INT8_L1_CHW[((DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN) >> 1)];
+%elif config.kernel.wt_data_t == 8:
+PI_L2 int8_t WEIGHT_INT8_L2_CHW[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN)] = WEIGHT_INT8;
+PI_L1 int8_t WEIGHT_INT8_L1_CHW[(DIM_KERNEL_X * DIM_KERNEL_Y * CH_IM_IN)];
+%endif
+%if config.less_precision == 2:
+PI_L1 ${pt_in} IM2COL_L1[(((DIM_KERNEL_X * (DIM_IM_IN_Y + PADDING_Y_TOP + PADDING_Y_BOTTOM)) + DIM_KERNEL_X) << 2) * NUM_CORES];
+PI_L1 int8_t WTBUFF_L1[((DIM_KERNEL_Y * DIM_KERNEL_X) << 2) * NUM_CORES];
+%elif config.less_precision == 4:
+PI_L1 ${pt_in} IM2COL_L1[(((DIM_KERNEL_X * (DIM_IM_IN_Y + PADDING_Y_TOP + PADDING_Y_BOTTOM)) + DIM_KERNEL_X) << 1) * NUM_CORES];
+PI_L1 int8_t WTBUFF_L1[((DIM_KERNEL_Y * DIM_KERNEL_X) << 1) * NUM_CORES];
+%elif config.less_precision == 8:
+PI_L1 ${pt_in} IM2COL_L1[((DIM_KERNEL_X * (DIM_IM_IN_Y + PADDING_Y_TOP + PADDING_Y_BOTTOM)) + DIM_KERNEL_X) * NUM_CORES];
+PI_L1 int8_t WTBUFF_L1[DIM_KERNEL_Y * DIM_KERNEL_X * NUM_CORES];
+%endif
+%if config.layer.bias == True:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = BIAS;
+%else:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = {0};
+%endif
+%elif config.kernel.type == 'linear_no_quant':
+%if config.kernel.in_data_t == 8:
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT8;
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)];
+%elif config.kernel.in_data_t == 4:
+PI_L2 ${pt_in} IN_INT4_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT4;
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+%elif config.kernel.in_data_t == 2:
+PI_L2 ${pt_in} IN_INT2_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT2;
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+%endif
+%if config.kernel.wt_data_t == 8:
+PI_L2 int8_t WEIGHT_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT)] = WEIGHT_INT8;
+PI_L1 int8_t WEIGHT_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT)];
+%elif config.kernel.wt_data_t == 4:
+PI_L2 int8_t WEIGHT_INT4_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT)] = WEIGHT_INT4;
+PI_L2 int8_t WEIGHT_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT) >> 1];
+PI_L1 int8_t WEIGHT_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT) >> 1];
+%elif config.kernel.wt_data_t == 2:
+PI_L2 int8_t WEIGHT_INT2_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT)] = WEIGHT_INT2;
+PI_L2 int8_t WEIGHT_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT) >> 2];
+PI_L1 int8_t WEIGHT_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT) >> 2];
+%endif
+PI_L2 int32_t OUT_L2[CH_IM_OUT] = OUT_INT32;
+PI_L1 int32_t OUT_L1[CH_IM_OUT];
+%if config.layer.bias == True:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = BIAS;
+%else:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = {0};
+%endif
+%elif config.kernel.type == 'linear_quant':
+%if config.kernel.in_data_t == 8:
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT8;
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)];
+%elif config.kernel.in_data_t == 4:
+PI_L2 ${pt_in} IN_INT4_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT4;
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+%elif config.kernel.in_data_t == 2:
+PI_L2 ${pt_in} IN_INT2_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT2;
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+%endif
+%if config.kernel.wt_data_t == 8:
+PI_L2 int8_t WEIGHT_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT)] = WEIGHT_INT8;
+PI_L1 int8_t WEIGHT_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT)];
+%elif config.kernel.wt_data_t == 4:
+PI_L2 int8_t WEIGHT_INT4_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT)] = WEIGHT_INT4;
+PI_L2 int8_t WEIGHT_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT) >> 1];
+PI_L1 int8_t WEIGHT_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT) >> 1];
+%elif config.kernel.wt_data_t == 2:
+PI_L2 int8_t WEIGHT_INT2_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT)] = WEIGHT_INT2;
+PI_L2 int8_t WEIGHT_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT) >> 2];
+PI_L1 int8_t WEIGHT_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y * CH_IM_OUT) >> 2];
+%endif
+%if config.kernel.out_data_t == 8:
+PI_L2 ${pt_out} OUT_INT8_L2[CH_IM_OUT] = OUT_INT8;
+PI_L2 ${pt_out} OUT_L2[CH_IM_OUT];
+PI_L1 ${pt_out} OUT_L1[CH_IM_OUT];
+%elif config.kernel.out_data_t == 4:
+PI_L2 ${pt_out} OUT_INT4_L2[CH_IM_OUT] = OUT_INT4;
+PI_L2 ${pt_out} OUT_INT8_L2[CH_IM_OUT >> 1];
+PI_L2 ${pt_out} OUT_L2[CH_IM_OUT >> 1];
+PI_L1 ${pt_out} OUT_L1[CH_IM_OUT >> 1];
+%elif config.kernel.out_data_t == 2:
+PI_L2 ${pt_out} OUT_INT2_L2[CH_IM_OUT] = OUT_INT2;
+PI_L2 ${pt_out} OUT_INT8_L2[CH_IM_OUT >> 2];
+PI_L2 ${pt_out} OUT_L2[CH_IM_OUT >> 2];
+PI_L1 ${pt_out} OUT_L1[CH_IM_OUT >> 2];
+%endif
+%if config.layer.bias == True:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = BIAS;
+%else:
+PI_L1 int8_t BIAS_L1[CH_IM_OUT] = {0};
+%endif
+%elif config.kernel.type == 'maxpool':
+%if config.kernel.in_data_t == 8:
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT8;
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)];
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT8;
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+%elif config.kernel.in_data_t == 4:
+PI_L2 ${pt_in} IN_INT4_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT4;
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+PI_L2 ${pt_out} OUT_INT4_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT4;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+%elif config.kernel.in_data_t == 2:
+PI_L2 ${pt_in} IN_INT2_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN_INT2;
+PI_L2 ${pt_in} IN_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+PI_L1 ${pt_in} IN_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+PI_L2 ${pt_out} OUT_INT2_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT2;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+%endif
+%endif
+
+%if config.kernel.type == 'add':
+%if config.kernel.in_data_t == 8:
+PI_L2 ${pt_in} IN1_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN1_INT8;
+PI_L1 ${pt_in} IN1_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)];
+%elif config.kernel.in_data_t == 4:
+PI_L2 ${pt_in} IN1_INT4_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN1_INT4;
+PI_L2 ${pt_in} IN1_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+PI_L1 ${pt_in} IN1_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+%elif config.kernel.in_data_t == 2:
+PI_L2 ${pt_in} IN1_INT2_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN1_INT2;
+PI_L2 ${pt_in} IN1_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+PI_L1 ${pt_in} IN1_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+%endif
+%if config.kernel.out_data_t == 8:
+PI_L2 ${pt_in} IN2_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN2_INT8;
+PI_L1 ${pt_in} IN2_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)];
+%elif config.kernel.out_data_t == 4:
+PI_L2 ${pt_in} IN2_INT4_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN2_INT4;
+PI_L2 ${pt_in} IN2_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+PI_L1 ${pt_in} IN2_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 1];
+%elif config.kernel.out_data_t == 2:
+PI_L2 ${pt_in} IN2_INT2_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y)] = IN2_INT2;
+PI_L2 ${pt_in} IN2_INT8_L2[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+PI_L1 ${pt_in} IN2_INT8_L1[(CH_IM_IN * DIM_IM_IN_X * DIM_IM_IN_Y) >> 2];
+%endif
+%if config.kernel.in_data_t == 8 and (config.kernel.in_data_t >= config.kernel.out_data_t):
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT8;
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)];
+%elif config.kernel.in_data_t == 4 and (config.kernel.in_data_t >= config.kernel.out_data_t):
+PI_L2 ${pt_out} OUT_INT4_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT4;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 1];
+%elif config.kernel.in_data_t == 2 and (config.kernel.in_data_t >= config.kernel.out_data_t):
+PI_L2 ${pt_out} OUT_INT2_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT)] = OUT_INT2;
+PI_L2 ${pt_out} OUT_INT8_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L2 ${pt_out} OUT_L2[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+PI_L1 ${pt_out} OUT_L1[(DIM_IM_OUT_X * DIM_IM_OUT_Y * CH_IM_OUT) >> 2];
+%endif
+%endif
+
+#endif

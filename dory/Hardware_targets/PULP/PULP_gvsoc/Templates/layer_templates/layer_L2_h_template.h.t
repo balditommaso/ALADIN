@@ -1,1 +1,8 @@
-../../../Common/Templates/layer_templates/layer_L2_h_template.h.t
+#ifndef __${func_name.upper()}_H__
+#define __${func_name.upper()}_H__
+
+void  ${func_name}(
+  void *args
+);
+
+#endif
