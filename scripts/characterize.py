@@ -152,7 +152,7 @@ def kernels(args):
         kernel_models.build(net, shape, layers, models[-1])
     cores = (8, 4, 2)               # the board runs Platforms 2-3 on 4 and 2 of its cores, as GVSoC does
     runs = kernel_fit.measure(models, args.target, cores, directory, reuse=args.reuse)
-    constants, measured, before, after = kernel_fit.fit(runs, load_characterization(path))
+    constants, measured, before, after = kernel_fit.fit(runs, load_characterization(path), kernel_fit.reference(name))
     for label, estimate in (("before", before), ("after", after)):
         error = 100 * (estimate - measured) / measured
         print(f"{label}: error per layer median {np.median(error):+.1f}%, |error| median {np.median(abs(error)):.1f}%, "

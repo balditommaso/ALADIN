@@ -76,6 +76,17 @@ APP_CFLAGS += -DSINGLE_CORE_DMA
 include ${prefix}vars.mk
 
 include $(RULES_DIR)/pmsis_rules.mk
+% if sdk == 'pulp-sdk':
+
+# pulp-sdk's libc (printf & co.) without LTO: GCC 7.1.1 crashes compiling it at link time (auto-inc-dec ICE in
+# pos_libc_prf, mobilenet_v1_case 1 on platform 2). DORY's code and the kernels keep -flto and the same
+# instructions (checked on mobilenet_v1_case 2, platform 2: they only move in memory). The shorter stem wins
+# over pulp-sdk's $(TARGET_BUILD_DIR)/$(APP)/%.o rule
+$(TARGET_BUILD_DIR)/$(APP)/lib/libc/minimal/%.o: lib/libc/minimal/%.c
+	@echo "CC  $< (no LTO)"
+	$(V)mkdir -p `dirname $@`
+	$(V)$(PULP_CC) -c $< -o $@ -MMD -MP $(filter-out -flto,$(PULP_APP_CFLAGS_$(APP)))
+% endif
 % if sdk == 'pulp-sdk' and not do_flash:
 
 ifeq ($(platform),fpga)

@@ -463,13 +463,15 @@ def test_depthwise_work_and_cycles(implementation, bits, group, height, stride, 
 def test_requant_pooling(input_bits, pool):
     """
     kernels/pooling.py, DORY's RequantPooling (pulp_nn_maxpool_<in>_<out>): a global pool (one output row) runs on
-    a single core; its work is the window values it compares (at the cost of 8-bit or sub-byte inputs) and the output
-    values it requantizes, plus the call; the other cores do nothing. pulp_nn_avgpool_<in>_<out> has the same row
-    split and window loop (a sum for a compare), so it is costed alike
+    a single core; its work is the window values it compares (at the cost of 8-bit or sub-byte inputs), the window
+    rows of its input bytes (passes of the column loop: 4 rows of 64 bytes at 8 bits, of 32 at 4 bits, two channels
+    a byte) and the output values it requantizes, plus the call; the other cores do nothing.
+    pulp_nn_avgpool_<in>_<out> has the same row split and loops (a sum for a compare), so it is costed alike
     """
+    from dataclasses import replace
     from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.descriptors import PoolKernelSpec
     from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.kernels.pooling import estimate_pool_compute
-    c = load_characterization("gvsoc").kernels
+    c = replace(load_characterization("gvsoc").kernels, requant_pool_row=7.0)     # whatever the file holds
     kernel = PoolKernelSpec(name=f"pulp_nn_{pool}pool_u{input_bits}_i8", input_height=4, input_width=4, channels=64,
                             output_height=1, output_width=1, kernel_height=4, kernel_width=4, stride_height=4,
                             stride_width=4, padding_top=0, padding_bottom=0, padding_left=0, padding_right=0,
@@ -477,9 +479,123 @@ def test_requant_pooling(input_bits, pool):
     r = estimate_pool_compute(kernel, ExecutionConfig(num_cores=8), c)
     assert r["model"] == "requant_maxpool_work_times_unit_costs" and r["active_cores"] == 1
     compare = c.requant_pool_compare_8bit if input_bits == 8 else c.requant_pool_compare_subbyte
-    assert r["core_results"][0]["work"] == {"compares": 64 * 16, "outputs": 64}
-    assert r["cycles"] == int(np.ceil(64 * 16 * compare + 64 * c.requant_pool_output + c.requant_pool_call))
+    rows = 64 * input_bits // 8 * 4
+    assert r["core_results"][0]["work"] == {"compares": 64 * 16, "rows": rows, "outputs": 64}
+    assert r["cycles"] == int(np.ceil(64 * 16 * compare + rows * c.requant_pool_row + 64 * c.requant_pool_output
+                                      + c.requant_pool_call))
     assert all(core["cycles"] == 0 for core in r["core_results"][1:])
+
+
+def test_requant_pooling_window_rows():
+    """
+    RequantPooling's window rows and compares count only the window positions inside the input (the kernel's k_y and
+    k_x bounds skip the padded ones), per output pixel and input byte (four 2-bit channels a byte); the 3 rows of a
+    3 x 3 output go in chunks of 2 (the kernel's integer log2 of its 3 cores is 1): rows 0-1 on core 0, row 2 on core 1
+    """
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.descriptors import PoolKernelSpec
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.kernels.pooling import estimate_pool_compute
+    kernel = PoolKernelSpec(name="pulp_nn_maxpool_u2_i8", input_height=5, input_width=5, channels=16, output_height=3,
+                            output_width=3, kernel_height=3, kernel_width=3, stride_height=2, stride_width=2,
+                            padding_top=1, padding_bottom=1, padding_left=1, padding_right=1, input_bits=2,
+                            output_bits=8)
+    r = estimate_pool_compute(kernel, ExecutionConfig(num_cores=8), load_characterization("gvsoc").kernels)
+    valid = (2, 3, 2)                       # the rows (columns) of the windows of output row (column) 0, 1, 2
+    assert [core["work"] for core in r["core_results"][:2]] == [
+        {"compares": 16 * sum(rows) * sum(valid), "rows": 16 // 4 * sum(rows) * 3, "outputs": len(rows) * 3 * 16}
+        for rows in (valid[:2], valid[2:])]
+    assert r["active_cores"] == 2 and all(core["cycles"] == 0 for core in r["core_results"][2:])
+
+
+def test_requant_pooling_kernel_loops():
+    """the loops kernels/pooling.py counts, in every pulp_nn_maxpool_<in>_<out> and pulp_nn_avgpool_<in>_<out>: per
+    output pixel, the input bytes (channels >> log2(8 / bits)), then the window's valid rows, then their columns"""
+    sources = {**kernel_sources(os.path.join("Pooling", "MaxPool"), r"pulp_nn_maxpool_[ui]\d_[ui]\d\.c$"),
+               **kernel_sources(os.path.join("Pooling", "AvgPool"), r"pulp_nn_avgpool_[ui]\d_[ui]\d\.c$")}
+    assert len(sources) == 72
+    for name, source in sources.items():
+        shift = {8: 0, 4: 1, 2: 2}[int(re.search(r"pool_[ui](\d)_", name).group(1))]
+        assert f"int ch_im_in_r = ch_im_in >> {shift};" in source, name
+        assert re.search(r"for \(i_y = start; i_y < stop; i_y\+\+\)\s*\{\s*for \(i_x = 0; i_x < dim_im_out_x; i_x\+\+\)"
+                         r".*for \(int ch_cnt = 0; ch_cnt < ch_im_in_r; ch_cnt\+\+\)"
+                         r"[^}]*for \(k_y = k_y_start; k_y < k_y_end; k_y\+\+\)"
+                         r"\s*\{\s*for \(k_x = k_x_start; k_x < k_x_end; k_x\+\+\)", source, re.S), name
+
+
+def test_kernel_models_requant_pool_coverage():
+    """
+    the benchmark's RequantPooling layers pin down the five costs of their model: their work counts (compares at 8
+    and at sub-byte bits, window rows, outputs, the call) have full rank, with windows of 2, 4 and 8 rows on 8-bit
+    values, 32 channels to the 768 of the evaluation networks' widest pool at both precisions, and two layers with
+    the 4-row window of sub-byte values of ResNet's pool (a single one would be the only data on it)
+    """
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.descriptors import PoolKernelSpec
+    from dory.Frontend_frameworks.QONNX.transformations.aladin_latency.kernels.pooling import estimate_pool_compute
+    kernel_models = _characterize_module("kernel_models")
+    c = load_characterization("gvsoc").kernels
+    work, pools = [], []
+    for name, (channels, h, w), layers in kernel_models.NETWORKS:
+        bits = 8
+        for layer in layers:
+            if layer[0] == "conv":
+                channels, bits, h, w = layer[1], layer[6], (h + layer[3] - 1) // layer[3], (w + layer[3] - 1) // layer[3]
+            elif layer[0] == "residual":
+                channels, bits = layer[1], layer[3]
+            elif layer[0] == "pool":
+                h, w = h // layer[2], w // layer[2]
+            elif layer[0] == "rpool":
+                kernel = PoolKernelSpec(name=f"pulp_nn_maxpool_u{bits}_i8", input_height=h, input_width=w,
+                                        channels=channels, output_height=1, output_width=1, kernel_height=h,
+                                        kernel_width=w, stride_height=h, stride_width=w, padding_top=0,
+                                        padding_bottom=0, padding_left=0, padding_right=0, input_bits=bits,
+                                        output_bits=8)
+                counts = estimate_pool_compute(kernel, ExecutionConfig(num_cores=8), c)["core_results"][0]["work"]
+                work.append([counts["compares"] * (bits == 8), counts["compares"] * (bits < 8), counts["rows"],
+                             counts["outputs"], 1])
+                pools.append((channels, h, bits))
+                h = w = 1
+    work = np.asarray(work, dtype=float)
+    assert np.linalg.matrix_rank(work / work.max(axis=0)) == 5, pools
+    assert {k for _, k, bits in pools if bits == 8} >= {2, 4, 8}
+    assert {768} <= {channels for channels, _, bits in pools if bits == 8} & {channels for channels, _, bits in pools
+                                                                                if bits < 8}
+    assert min(channels for channels, _, _ in pools) <= 32
+    assert sum(k == 4 and bits < 8 for _, k, bits in pools) >= 2
+
+
+def test_kernel_fit_frozen_reference(monkeypatch):
+    """
+    kernel_fit.fit starts from and pulls toward the reference costs, not the characterization's: the same measurements
+    refitted from a file with other costs give the same costs; a cost no layer exercises keeps its reference value; a
+    cost missing from the reference (no ridge) is fitted from its default; the fixed constants are the file's; the
+    2-bit leftover product follows the 4-bit ratio. On a linear stand-in for the estimator (layer cycles = work x
+    costs)
+    """
+    from dataclasses import fields, replace
+    import dory.Frontend_frameworks.QONNX.transformations.aladin_latency_model as alm
+    kernel_fit = _characterize_module("kernel_fit")
+    base = load_characterization("gvsoc")
+    prior = kernel_fit.reference("gvsoc")
+    names = [f.name for f in fields(alm.KernelCostModel) if f.name not in kernel_fit.FIXED]
+    assert "requant_pool_row" not in prior and set(prior) == set(names) - {"requant_pool_row"}
+    rng = np.random.default_rng(0)
+    work = (rng.uniform(0, 1, size=(3 * len(names), len(names)))   # every exercised cost weighs in the layer cycles
+            * np.asarray([(k not in ("linear_output", *kernel_fit.DERIVED)) / max(prior.get(k, 6.0), 0.25)
+                          for k in names]))
+    truth = {k: prior.get(k, 6.0) * rng.uniform(0.9, 1.1) for k in names}
+    measured = work @ np.asarray([truth[k] for k in names])
+    nodes = [SimpleNamespace(name=f"layer{i}") for i in range(len(measured))]
+    runs = [(nodes, None, 8, {node.name: m for node, m in zip(nodes, measured)}, "net")]
+    monkeypatch.setattr(kernel_fit, "_estimate", lambda runs, characterization, costs:
+                        work @ np.asarray([costs[k] for k in names]))
+    drifted = replace(base, kernels=replace(base.kernels, **{k: 3 * getattr(base.kernels, k) + 1 for k in names}))
+    fitted, _, _, after = kernel_fit.fit(runs, base, prior)
+    assert kernel_fit.fit(runs, drifted, prior)[0] == fitted
+    assert fitted["linear_output"] == prior["linear_output"]
+    assert all(fitted[k] == getattr(base.kernels, k) for k in kernel_fit.FIXED)
+    assert fitted["conv_single_mac_w2"] == round(fitted["conv_mac_w2"] * fitted["conv_single_mac_w4"]
+                                                 / fitted["conv_mac_w4"], 3)
+    assert fitted["requant_pool_row"] == pytest.approx(truth["requant_pool_row"], rel=0.02)
+    assert np.abs(after / measured - 1).max() < 0.02
 
 
 def test_requant_pooling_family():

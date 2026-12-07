@@ -3,9 +3,13 @@ Kernel characterization (scripts/characterize.py --kernels): the per-family cost
 (characterization "kernels": cycles per unit of work and per call) fitted on the synthetic benchmark networks of
 kernel_models.py, measured layer by layer on the target. A core's cycles are linear in these costs (work counts x
 costs) and a layer takes those of its slowest core, so the fit is a least squares on its linearization: non-negative,
-on relative errors (every layer counts alike), and with a small ridge toward the current values, which keeps the
-costs that no benchmark layer exercises; repeated a few times, as the slowest core can change. The data-movement
-constants (from the disassembly) and the fallback factors are not fitted.
+on relative errors (every layer counts alike), and with a small ridge toward fixed reference values
+(characterization/reference/<platform>.json, the costs of the submitted revision), which keeps the costs that no
+benchmark layer exercises; repeated a few times, as the slowest core can change. The reference, not the costs of the
+previous fit: a ridge toward those would chain the fits, and a cost the layers do not pin down would drift from one
+characterization to the next. The data-movement constants (from the disassembly) and the fallback factors are not
+fitted; the cost of a leftover product with 2-bit weights, which no benchmark layer exercises, is set from the 4-bit
+ratio (DERIVED).
 """
 import contextlib
 import io
@@ -24,9 +28,13 @@ from dory.Utils.integer_reference import set_checksums, simulate, write_input
 
 FIXED = ("shuffle_cycles_per_channel_8bit", "shuffle_cycles_per_channel_subbyte", "shuffle_pixel_overhead_cycles",
          "mac_fallback_factor", "grouped_fallback_efficiency")
+DERIVED = {"conv_single_mac_w2": lambda c: c["conv_mac_w2"] * c["conv_single_mac_w4"] / c["conv_mac_w4"]}
 CONFIG = {"BNRelu_bits": 32, "code reserved space": 150000, "input_bits": 8, "input_signed": False}
 L2_DESCRIPTION = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                               "dory", "Hardware_targets", "PULP", "PULP_L2", "HW_description.json")
+REFERENCE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                         "dory", "Frontend_frameworks", "QONNX", "transformations", "aladin_latency",
+                         "characterization", "reference")
 
 
 def measure(models, target, cores, output, reuse=False):
@@ -102,14 +110,25 @@ def nnls(a, b, iterations=500):
     return x
 
 
-def fit(runs, characterization, ridge=0.05, steps=3):
-    """the fitted constants (dict) and the measured / before / after cycles of every layer"""
+def reference(name):
+    """the frozen kernel costs of platform `name` (gvsoc, zcu102) that the fit is pulled toward"""
+    with open(os.path.join(REFERENCE, f"{name}.json")) as f:
+        return json.load(f)["kernels"]
+
+
+def fit(runs, characterization, prior, ridge=0.05, steps=3):
+    """the fitted constants (dict) and the measured / before / after cycles of every layer. prior: the reference costs
+    (reference()), the fit's starting point and what its ridge pulls toward, so that refitting the same measurements
+    gives the same costs; a cost missing from it starts at its default and has no ridge. The characterization gives
+    the fixed constants and the before estimate"""
     measured = np.asarray([cycles[node.name] for hw, code, n, cycles, _ in runs for node in hw if node.name in cycles],
                           dtype=float)
-    prior = {f.name: getattr(characterization.kernels, f.name) for f in fields(alm.KernelCostModel)}
-    names = [k for k in prior if k not in FIXED]
-    current = dict(prior)
-    before = _estimate(runs, characterization, current)
+    present = {f.name: getattr(characterization.kernels, f.name) for f in fields(alm.KernelCostModel)}
+    names = [k for k in present if k not in FIXED and k not in DERIVED]
+    anchored = [j for j, k in enumerate(names) if k in prior]
+    defaults = {f.name: f.default for f in fields(alm.KernelCostModel)}
+    current = {**present, **{k: prior.get(k, defaults[k]) for k in names}}
+    before = _estimate(runs, characterization, present)
     for _ in range(steps):
         f0 = _estimate(runs, characterization, current)
         x0 = np.asarray([current[k] for k in names])
@@ -121,11 +140,15 @@ def fit(runs, characterization, ridge=0.05, steps=3):
         # relative residuals: (f0 + J (x - x0) - y) / y; ridge toward the prior, scaled by it
         a = jacobian / measured[:, None]
         b = (measured - f0 + jacobian @ x0) / measured
-        scale = np.asarray([max(prior[k], 0.25) for k in names])
-        a = np.vstack([a, ridge * np.diag(1.0 / scale)])
-        b = np.concatenate([b, ridge * np.asarray([prior[k] for k in names]) / scale])
+        target = np.asarray([prior[names[j]] for j in anchored])
+        scale = np.maximum(target, 0.25)
+        penalty = np.zeros((len(anchored), len(names)))
+        penalty[np.arange(len(anchored)), anchored] = ridge / scale
+        a = np.vstack([a, penalty])
+        b = np.concatenate([b, ridge * target / scale])
         x = nnls(a, b)
         current = {**current, **{k: float(round(v, 3)) for k, v in zip(names, x)}}
+    current.update({k: float(round(derive(current), 3)) for k, derive in DERIVED.items()})
     after = _estimate(runs, characterization, current)
     return current, measured, before, after
 

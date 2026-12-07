@@ -58,6 +58,20 @@ NETWORKS = [
     ("kb_rpool_wide4", (3, 32, 32), [("conv", 64, 3, 2, 1, 8, 4, "default"), ("conv", 128, 3, 2, 1, 4, 4, "default"),
                                      ("conv", 256, 3, 2, 1, 4, 4, "default"), ("conv", 256, 1, 2, 1, 4, 4, "default"),
                                      ("rpool",), ("fc", 10, 8)]),
+    # RequantPooling over 768 channels (a 2 x 2 map, as MobileNet's last pool), 8- and 4-bit, over a 4 x 4 map of 192
+    # 8-bit channels (as ShuffleNet's) and of 32 4-bit ones (with kb_extra's, as ResNet's): with the ones above,
+    # windows of 2, 4 and 8 rows at both precisions and 32 to 768 channels, so the cost per window row (a pass of the
+    # column loop) is apart from those per element and per output
+    ("kb_rpool_deep8", (3, 32, 32), [("conv", 32, 3, 2, 1, 8, 8, "default"), ("conv", 64, 3, 2, 1, 8, 8, "default"),
+                                     ("conv", 128, 3, 2, 1, 4, 8, "default"), ("conv", 768, 1, 2, 1, 4, 8, "default"),
+                                     ("rpool",), ("fc", 10, 8)]),
+    ("kb_rpool_deep4", (3, 32, 32), [("conv", 32, 3, 2, 1, 8, 8, "default"), ("conv", 64, 3, 2, 1, 8, 8, "default"),
+                                     ("conv", 128, 3, 2, 1, 4, 8, "default"), ("conv", 768, 1, 2, 1, 4, 4, "default"),
+                                     ("rpool",), ("fc", 10, 8)]),
+    ("kb_rpool_k4", (3, 32, 32), [("conv", 32, 3, 2, 1, 8, 8, "default"), ("conv", 64, 3, 2, 1, 8, 8, "default"),
+                                  ("conv", 192, 3, 2, 1, 4, 8, "default"), ("rpool",), ("fc", 10, 8)]),
+    ("kb_rpool_narrow4", (3, 32, 32), [("conv", 16, 3, 2, 1, 8, 8, "default"), ("conv", 32, 3, 2, 1, 8, 8, "default"),
+                                       ("conv", 32, 3, 2, 1, 8, 4, "default"), ("rpool",), ("fc", 10, 8)]),
     ("kb_residual", (3, 32, 32), [("conv", 32, 3, 2, 1, 8, 8, "default"), ("residual", 32, 8, 8),
                                   ("conv", 64, 3, 2, 1, 4, 4, "default"), ("residual", 64, 4, 4),
                                   ("residual", 64, 2, 4), ("pool", 2, 2), ("fc", 10, 8)]),

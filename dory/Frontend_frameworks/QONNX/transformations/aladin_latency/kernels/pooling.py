@@ -75,18 +75,21 @@ def pool_pass_cycles(kernel: PoolKernelSpec, elements: int, windows: int, cost: 
 def _requant_maxpool(kernel: PoolKernelSpec, execution: ExecutionConfig, cost: KernelCostModel) -> Dict[str, Any]:
     """
     pulp_nn_maxpool_<in>_<out> (DORY's RequantPooling: a max pool that requantizes its outputs): output rows over at
-    most out_h cores (the kernel's chunks); a core's work is the window elements it compares (the valid ones) and its
-    output values, each requantized (a global pool runs on a single core)
+    most out_h cores (the kernel's chunks); a core's work is the window elements it compares (the valid ones), the
+    window rows it walks, and its output values, each requantized (a global pool runs on a single core). The kernel
+    loops over the input bytes of a pixel (channels * bits / 8: a sub-byte byte packs several channels), then the
+    window's rows, then their columns: a window row of a byte is a pass of the column loop
     """
     n_cores = min(execution.num_cores, kernel.output_height)
     log2_cores = int(log2(n_cores)) if n_cores > 1 else 0
     chunk = (kernel.output_height >> log2_cores) + int((kernel.output_height & (n_cores - 1)) != 0)
     per_compare = cost.requant_pool_compare_8bit if kernel.input_bits >= 8 else cost.requant_pool_compare_subbyte
+    byte_channels = kernel.channels * min(kernel.input_bits, 8) // 8
     core_results = []
     for core_id in range(execution.num_cores):
         start = chunk * core_id
         stop = min(start + chunk, kernel.output_height)
-        compares = pixels = 0
+        compares = window_rows = pixels = 0
         for out_y in range(start, max(start, stop)):
             rows = (min(out_y * kernel.stride_height - kernel.padding_top + kernel.kernel_height, kernel.input_height)
                     - max(0, out_y * kernel.stride_height - kernel.padding_top))
@@ -94,10 +97,11 @@ def _requant_maxpool(kernel: PoolKernelSpec, execution: ExecutionConfig, cost: K
                 columns = (min(out_x * kernel.stride_width - kernel.padding_left + kernel.kernel_width,
                                kernel.input_width) - max(0, out_x * kernel.stride_width - kernel.padding_left))
                 compares += kernel.channels * max(0, rows) * max(0, columns)
+                window_rows += byte_channels * max(0, rows)
                 pixels += 1
-        work = {'compares': compares, 'outputs': pixels * kernel.channels}
-        cycles = (work['compares'] * per_compare + work['outputs'] * cost.requant_pool_output
-                  + cost.requant_pool_call) if pixels else 0
+        work = {'compares': compares, 'rows': window_rows, 'outputs': pixels * kernel.channels}
+        cycles = (work['compares'] * per_compare + work['rows'] * cost.requant_pool_row
+                  + work['outputs'] * cost.requant_pool_output + cost.requant_pool_call) if pixels else 0
         core_results.append({'core_id': core_id, 'output_pixels': pixels, 'work': work, 'cycles': ceil(cycles)})
     return {
         'model': 'requant_maxpool_work_times_unit_costs',

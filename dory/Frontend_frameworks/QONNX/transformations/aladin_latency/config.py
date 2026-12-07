@@ -151,9 +151,11 @@ class KernelCostModel:
     pool_element_subbyte: float = 4.2
     pool_window: float = 40.0
     pool_call: float = 550.0
-    # requantizing max pooling (DORY's RequantPooling): per window element compared, per output value, per call
+    # requantizing max pooling (DORY's RequantPooling): per window element compared, per window row of an input byte
+    # of channels (the loop over a row's columns), per output value, per call
     requant_pool_compare_8bit: float = 3.9
     requant_pool_compare_subbyte: float = 2.8
+    requant_pool_row: float = 0.0
     requant_pool_output: float = 33.0
     requant_pool_call: float = 230.0
     # element-wise addition: per output value, per call

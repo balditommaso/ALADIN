@@ -9,6 +9,7 @@ image (the board variants only with --board, alone, the FPGA programmed and PULP
 """
 import os
 import re
+import subprocess
 from collections import namedtuple
 
 import numpy as np
@@ -132,6 +133,16 @@ int main()
 """
 
 
+def write_makefile(app, num_cores):
+    """DORY's app Makefile (L2 only, pulp-sdk) and an empty vars.mk in app"""
+    with open(os.path.join(app, "Makefile"), "w") as f:
+        f.write(Template(filename=os.path.join(ROOT, "dory", "Hardware_targets", "PULP", "Common", "Templates",
+                                               "Makefile.t")).render(
+            num_cores=num_cores, sdk="pulp-sdk", do_flash=False, blocking_dma=False, single_core_dma=False, prefix="",
+            aladin_root=ROOT))
+    open(os.path.join(app, "vars.mk"), "w").close()
+
+
 def run_kernel(directory, sources, buffers, call, target, num_cores=8):
     """builds an app that runs `call` (a C statement on the buffers) on num_cores cores on the target (gvsoc or
     board); fails on a wrong output byte or a changed guard byte, listing them"""
@@ -147,17 +158,36 @@ def run_kernel(directory, sources, buffers, call, target, num_cores=8):
             g.write(f.read())
     with open(os.path.join(app, "src", "main.c"), "w") as f:
         f.write(Template(MAIN).render(buffers=buffers, call=call))
-    with open(os.path.join(app, "Makefile"), "w") as f:
-        f.write(Template(filename=os.path.join(ROOT, "dory", "Hardware_targets", "PULP", "Common", "Templates",
-                                               "Makefile.t")).render(
-            num_cores=num_cores, sdk="pulp-sdk", do_flash=False, blocking_dma=False, single_core_dma=False, prefix="",
-            aladin_root=ROOT))
-    open(os.path.join(app, "vars.mk"), "w").close()
+    write_makefile(app, num_cores)
     stdout = (run_gvsoc if target == "gvsoc" else run_board)(app, num_cores)
     errors = re.search(r"^KERNEL_TEST,(\d+)", stdout, re.M)
     assert errors, f"the test app did not finish:\n{stdout[-2000:]}"
     report = [line for line in stdout.splitlines() if line.startswith(("MISMATCH", "GUARD"))]
     assert int(errors.group(1)) == 0, "\n".join(report[:40])
+
+
+@pytest.mark.gvsoc
+def test_makefile_libc_without_lto(tmp_path):
+    """
+    DORY's app Makefile compiles pulp-sdk's libc (printf & co.) without -flto: GCC 7.1.1 crashes compiling
+    pos_libc_prf at link time in some apps (mobilenet_v1_case 1, platform 2). Every other source, DORY's code and
+    the kernels included, keeps -flto, and so does the link.
+    """
+    app = str(tmp_path)
+    os.makedirs(os.path.join(app, "src"))
+    open(os.path.join(app, "src", "main.c"), "w").close()
+    write_makefile(app, 8)
+    lines = subprocess.run(["make", "-n", "-C", app, "all", "platform=gvsoc"], capture_output=True, text=True,
+                           check=True).stdout.splitlines()
+    compiles = {re.search(r" -c (\S+)", line).group(1): line.split() for line in lines if " -c " in line}
+    libc = [source for source in compiles if "/lib/libc/minimal/" in source]
+    others = [source for source in compiles if source not in libc]
+    assert any(source.endswith("/prf.c") for source in libc), sorted(compiles)
+    assert [source for source in libc if "-flto" in compiles[source]] == []
+    assert "src/main.c" in others
+    assert [source for source in others if "-flto" not in compiles[source]] == []
+    link = [line.split() for line in lines if " -c " not in line and re.search(r"gcc\b.* -o \S+/main/main\s", line)]
+    assert len(link) == 1 and "-flto" in link[0]
 
 
 @pytest.mark.parametrize("target", TARGETS)
